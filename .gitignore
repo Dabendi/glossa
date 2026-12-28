@@ -1,0 +1,15 @@
+# Secrets & local user settings (NEVER commit)
+.env
+.env.*
+!.env.example
+glossa_settings.json
+
+# Rust build artifacts
+/target/
+**/target/
+
+# Logs, temp files, OS metadata
+*.log
+*.tmp
+.DS_Store
+Thumbs.db

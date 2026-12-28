@@ -1,0 +1,7 @@
+# Optional linker configuration when building with the LLVM-MinGW target:
+#   cargo build --release --target x86_64-pc-windows-gnullvm
+# Standard Windows MSVC builds (`cargo build --release`) work out of the box.
+
+[target.x86_64-pc-windows-gnullvm]
+linker = "rust-lld"
+rustflags = ["-C", "linker-flavor=ld.lld", "-C", "link-self-contained=yes"]
