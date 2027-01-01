@@ -20,8 +20,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetDoubleClickTime, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS,
-    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_CONTROL, VK_D, VK_LWIN, VK_MENU,
-    VK_RWIN, VK_S, VK_SHIFT,
+    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_CONTROL, VK_D, VK_L, VK_LWIN,
+    VK_MENU, VK_RWIN, VK_S, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetAncestor, GetClassNameW, GetCursorInfo, GetCursorPos, GetForegroundWindow,
@@ -37,6 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const HOTKEY_ID: i32 = 1;
 const SCREENSHOT_HOTKEY_ID: i32 = 2;
+const LIVE_SPEECH_HOTKEY_ID: i32 = 3;
 
 const EXCLUDED_WINDOW_CLASSES: &[&str] = &[
     "ConsoleWindowClass",
@@ -561,6 +562,7 @@ pub struct HookCallbacks {
     pub on_mouse_selection: Arc<dyn Fn(i32, i32) + Send + Sync>,
     pub on_hotkey: Arc<dyn Fn(i32, i32) + Send + Sync>,
     pub on_screenshot_hotkey: Arc<dyn Fn(i32, i32) + Send + Sync>,
+    pub on_live_speech_hotkey: Arc<dyn Fn(i32, i32) + Send + Sync>,
     pub on_dismiss: Arc<dyn Fn(i32, i32, &'static str) + Send + Sync>,
 }
 
@@ -572,6 +574,7 @@ enum HookEventKind {
     Wheel,
     Hotkey,
     ScreenshotHotkey,
+    LiveSpeechHotkey,
     Stop,
 }
 
@@ -629,6 +632,7 @@ struct SharedHookState {
     hover_enabled: AtomicBool,
     hotkey_active: AtomicBool,
     screenshot_hotkey_active: AtomicBool,
+    live_speech_hotkey_active: AtomicBool,
     mouse_hook_installed: AtomicBool,
     hook_thread_id: AtomicU32,
     interaction_gen: Arc<AtomicU64>,
@@ -656,8 +660,10 @@ struct HookThreadLocal {
     hotkey_modifiers: u32,
     fallback_hotkey_vk: Option<u32>,
     fallback_screenshot_vk: Option<u32>,
+    fallback_live_speech_vk: Option<u32>,
     hotkey_latched: bool,
     screenshot_latched: bool,
+    live_speech_latched: bool,
 }
 
 thread_local! {
@@ -728,19 +734,21 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     if let Some(tls) = borrow.as_mut() {
                         kbd_hook = tls.kbd_hook;
                         let matched = if tls.fallback_hotkey_vk == Some(vk) {
-                            Some((HookEventKind::Hotkey, true))
+                            Some((HookEventKind::Hotkey, 0u8))
                         } else if tls.fallback_screenshot_vk == Some(vk) {
-                            Some((HookEventKind::ScreenshotHotkey, false))
+                            Some((HookEventKind::ScreenshotHotkey, 1u8))
+                        } else if tls.fallback_live_speech_vk == Some(vk) {
+                            Some((HookEventKind::LiveSpeechHotkey, 2u8))
                         } else {
                             None
                         };
 
-                        if let Some((kind, is_primary)) = matched {
+                        if let Some((kind, slot)) = matched {
                             if msg == WM_KEYUP || msg == WM_SYSKEYUP {
-                                if is_primary {
-                                    tls.hotkey_latched = false;
-                                } else {
-                                    tls.screenshot_latched = false;
+                                match slot {
+                                    0 => tls.hotkey_latched = false,
+                                    1 => tls.screenshot_latched = false,
+                                    _ => tls.live_speech_latched = false,
                                 }
                             } else if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
                                 let mods = tls.hotkey_modifiers;
@@ -765,10 +773,10 @@ unsafe extern "system" fn low_level_keyboard_proc(
                                     && shift_down == need_shift
                                     && win_down == need_win
                                 {
-                                    let latched = if is_primary {
-                                        &mut tls.hotkey_latched
-                                    } else {
-                                        &mut tls.screenshot_latched
+                                    let latched = match slot {
+                                        0 => &mut tls.hotkey_latched,
+                                        1 => &mut tls.screenshot_latched,
+                                        _ => &mut tls.live_speech_latched,
                                     };
                                     if !*latched {
                                         *latched = true;
@@ -802,6 +810,7 @@ pub struct WindowsInputHookManager {
     callbacks: HookCallbacks,
     hotkey_vk: u32,
     screenshot_hotkey_vk: u32,
+    live_speech_hotkey_vk: Option<u32>,
     hotkey_modifiers: u32,
     shared: Arc<SharedHookState>,
     running: bool,
@@ -834,16 +843,34 @@ impl WindowsInputHookManager {
         screenshot_hotkey_vk: u32,
         interaction_gen: Arc<AtomicU64>,
     ) -> Self {
+        Self::with_all_hotkeys_and_gen(
+            callbacks,
+            hotkey_vk,
+            screenshot_hotkey_vk,
+            Some(VK_L.0 as u32),
+            interaction_gen,
+        )
+    }
+
+    pub fn with_all_hotkeys_and_gen(
+        callbacks: HookCallbacks,
+        hotkey_vk: u32,
+        screenshot_hotkey_vk: u32,
+        live_speech_hotkey_vk: Option<u32>,
+        interaction_gen: Arc<AtomicU64>,
+    ) -> Self {
         let default_mods = (MOD_CONTROL | MOD_ALT | MOD_NOREPEAT).0;
         Self {
             callbacks,
             hotkey_vk,
             screenshot_hotkey_vk,
+            live_speech_hotkey_vk,
             hotkey_modifiers: default_mods,
             shared: Arc::new(SharedHookState {
                 hover_enabled: AtomicBool::new(true),
                 hotkey_active: AtomicBool::new(false),
                 screenshot_hotkey_active: AtomicBool::new(false),
+                live_speech_hotkey_active: AtomicBool::new(false),
                 mouse_hook_installed: AtomicBool::new(false),
                 hook_thread_id: AtomicU32::new(0),
                 interaction_gen,
@@ -878,6 +905,10 @@ impl WindowsInputHookManager {
         self.shared.screenshot_hotkey_active.load(Ordering::SeqCst)
     }
 
+    pub fn is_live_speech_hotkey_active(&self) -> bool {
+        self.shared.live_speech_hotkey_active.load(Ordering::SeqCst)
+    }
+
     pub fn is_mouse_hook_installed(&self) -> bool {
         self.shared.mouse_hook_installed.load(Ordering::SeqCst)
     }
@@ -907,6 +938,9 @@ impl WindowsInputHookManager {
             .screenshot_hotkey_active
             .store(false, Ordering::SeqCst);
         self.shared
+            .live_speech_hotkey_active
+            .store(false, Ordering::SeqCst);
+        self.shared
             .mouse_hook_installed
             .store(false, Ordering::SeqCst);
         self.shared.hook_thread_id.store(0, Ordering::SeqCst);
@@ -923,10 +957,20 @@ impl WindowsInputHookManager {
         let hook_shared = Arc::clone(&self.shared);
         let hotkey_vk = self.hotkey_vk;
         let screenshot_vk = self.screenshot_hotkey_vk;
+        let live_speech_vk = self.live_speech_hotkey_vk;
         let hotkey_mods = self.hotkey_modifiers;
         let hook_handle = thread::Builder::new()
             .name("GlossaWin32HookLoop".to_string())
-            .spawn(move || hook_loop(hook_shared, tx, hotkey_vk, screenshot_vk, hotkey_mods));
+            .spawn(move || {
+                hook_loop(
+                    hook_shared,
+                    tx,
+                    hotkey_vk,
+                    screenshot_vk,
+                    live_speech_vk,
+                    hotkey_mods,
+                )
+            });
 
         match (dispatch_handle, hook_handle) {
             (Ok(dh), Ok(hh)) => {
@@ -1001,6 +1045,9 @@ impl WindowsInputHookManager {
             .screenshot_hotkey_active
             .store(false, Ordering::SeqCst);
         self.shared
+            .live_speech_hotkey_active
+            .store(false, Ordering::SeqCst);
+        self.shared
             .mouse_hook_installed
             .store(false, Ordering::SeqCst);
         self.shared.hook_thread_id.store(0, Ordering::SeqCst);
@@ -1046,6 +1093,7 @@ fn hook_loop(
     tx: SyncSender<RawHookEvent>,
     hotkey_vk: u32,
     screenshot_vk: u32,
+    live_speech_vk: Option<u32>,
     hotkey_mods: u32,
 ) {
     ensure_per_monitor_dpi_aware_thread();
@@ -1079,6 +1127,19 @@ fn hook_loop(
         .is_ok()
     };
 
+    let live_speech_registered = match live_speech_vk {
+        Some(vk) if vk != hotkey_vk && vk != screenshot_vk => unsafe {
+            RegisterHotKey(
+                HWND::default(),
+                LIVE_SPEECH_HOTKEY_ID,
+                HOT_KEY_MODIFIERS(hotkey_mods),
+                vk,
+            )
+            .is_ok()
+        },
+        _ => false,
+    };
+
     let fallback_hotkey_vk = if !hotkey_registered {
         Some(hotkey_vk)
     } else {
@@ -1088,6 +1149,10 @@ fn hook_loop(
         Some(screenshot_vk)
     } else {
         None
+    };
+    let fallback_live_speech_vk = match live_speech_vk {
+        Some(vk) if !live_speech_registered && vk != hotkey_vk && vk != screenshot_vk => Some(vk),
+        _ => None,
     };
 
     // Populate thread-local state before installing hooks so callbacks see valid state immediately.
@@ -1101,12 +1166,17 @@ fn hook_loop(
             hotkey_modifiers: hotkey_mods,
             fallback_hotkey_vk,
             fallback_screenshot_vk,
+            fallback_live_speech_vk,
             hotkey_latched: false,
             screenshot_latched: false,
+            live_speech_latched: false,
         });
     });
 
-    let kbd_hook = if fallback_hotkey_vk.is_some() || fallback_screenshot_vk.is_some() {
+    let kbd_hook = if fallback_hotkey_vk.is_some()
+        || fallback_screenshot_vk.is_some()
+        || fallback_live_speech_vk.is_some()
+    {
         unsafe { install_ll_hook(WH_KEYBOARD_LL, low_level_keyboard_proc) }
     } else {
         None
@@ -1139,6 +1209,10 @@ fn hook_loop(
         screenshot_registered || (kbd_hook.is_some() && fallback_screenshot_vk.is_some()),
         Ordering::SeqCst,
     );
+    shared.live_speech_hotkey_active.store(
+        live_speech_registered || (kbd_hook.is_some() && fallback_live_speech_vk.is_some()),
+        Ordering::SeqCst,
+    );
 
     shared.ready.set();
 
@@ -1160,6 +1234,14 @@ fn hook_loop(
             } else if msg.wParam.0 == SCREENSHOT_HOTKEY_ID as usize {
                 let _ = tx.try_send(RawHookEvent {
                     kind: HookEventKind::ScreenshotHotkey,
+                    x: 0,
+                    y: 0,
+                    ts_secs,
+                    gen: 0,
+                });
+            } else if msg.wParam.0 == LIVE_SPEECH_HOTKEY_ID as usize {
+                let _ = tx.try_send(RawHookEvent {
+                    kind: HookEventKind::LiveSpeechHotkey,
                     x: 0,
                     y: 0,
                     ts_secs,
@@ -1190,6 +1272,11 @@ fn hook_loop(
             let _ = UnregisterHotKey(HWND::default(), SCREENSHOT_HOTKEY_ID);
         }
     }
+    if live_speech_registered {
+        unsafe {
+            let _ = UnregisterHotKey(HWND::default(), LIVE_SPEECH_HOTKEY_ID);
+        }
+    }
 
     HOOK_TLS.with(|cell| {
         *cell.borrow_mut() = None;
@@ -1199,6 +1286,9 @@ fn hook_loop(
     shared.hotkey_active.store(false, Ordering::SeqCst);
     shared
         .screenshot_hotkey_active
+        .store(false, Ordering::SeqCst);
+    shared
+        .live_speech_hotkey_active
         .store(false, Ordering::SeqCst);
     shared.hook_thread_id.store(0, Ordering::SeqCst);
     shared.ready.set();
@@ -1226,6 +1316,10 @@ fn dispatch_loop(
             HookEventKind::ScreenshotHotkey => {
                 let (cx, cy) = get_cursor_pos();
                 (callbacks.on_screenshot_hotkey)(cx, cy);
+            }
+            HookEventKind::LiveSpeechHotkey => {
+                let (cx, cy) = get_cursor_pos();
+                (callbacks.on_live_speech_hotkey)(cx, cy);
             }
             HookEventKind::Wheel => {
                 let root = get_root_window_at(event.x, event.y);
@@ -1428,6 +1522,7 @@ mod tests {
             on_mouse_selection: Arc::new(|_, _| {}),
             on_hotkey: Arc::new(|_, _| {}),
             on_screenshot_hotkey: Arc::new(|_, _| {}),
+            on_live_speech_hotkey: Arc::new(|_, _| {}),
             on_dismiss: Arc::new(|_, _, _| {}),
         }
     }
@@ -1549,12 +1644,19 @@ mod tests {
 
     #[test]
     fn hook_manager_start_and_stop_cleanly() {
-        // Use rarely used F23 / F24 keys so we don't collide with existing Ctrl+Alt+D/S apps.
-        let mut mgr = WindowsInputHookManager::with_hotkeys(noop_callbacks(), 0x86, 0x87);
+        // Use rarely used F23 / F24 / F22 keys so we don't collide with existing Ctrl+Alt+D/S/L apps.
+        let mut mgr = WindowsInputHookManager::with_all_hotkeys_and_gen(
+            noop_callbacks(),
+            0x86,
+            0x87,
+            Some(0x85),
+            Arc::new(AtomicU64::new(0)),
+        );
         assert!(mgr.start());
         assert!(mgr.is_mouse_hook_installed());
         assert!(mgr.is_hotkey_active());
         assert!(mgr.is_screenshot_hotkey_active());
+        assert!(mgr.is_live_speech_hotkey_active());
 
         mgr.set_hover_enabled(false);
         mgr.set_hover_enabled(true);
@@ -1563,6 +1665,7 @@ mod tests {
         assert!(!mgr.is_mouse_hook_installed());
         assert!(!mgr.is_hotkey_active());
         assert!(!mgr.is_screenshot_hotkey_active());
+        assert!(!mgr.is_live_speech_hotkey_active());
     }
 
     #[test]

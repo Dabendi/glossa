@@ -17,18 +17,25 @@ const LEAVE_HIDE_MS: u64 = 1500;
 const COPY_FEEDBACK_MS: u64 = 450;
 const MIN_DWELL_MS: u32 = 16;
 
-/// Interactive hit zone within the two-button floating selection capsule.
+/// Interactive hit zone within the floating selection capsule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HoverZone {
     #[default]
     None,
     Translate,
     Copy,
+    Natural,
 }
 
 /// Pure hit-test mapping client-area pixel `(mx, my)` inside a `win_w x win_h` capsule to its
-/// corresponding button zone (`Translate` on the left, `Copy` on the right, or `None` on shadow).
-pub fn hit_test_hover_pill(mx: i32, my: i32, win_w: i32, win_h: i32) -> HoverZone {
+/// corresponding button zone (`Translate`, `Copy`, optional `Natural` on the right, or `None`).
+pub fn hit_test_hover_pill_with_natural(
+    mx: i32,
+    my: i32,
+    win_w: i32,
+    win_h: i32,
+    has_natural: bool,
+) -> HoverZone {
     if mx < 0 || my < 0 || mx >= win_w || my >= win_h || win_w <= 0 || win_h <= 0 {
         return HoverZone::None;
     }
@@ -38,19 +45,37 @@ pub fn hit_test_hover_pill(mx: i32, my: i32, win_w: i32, win_h: i32) -> HoverZon
     let cy = h * 0.5;
     let pill_r = 19.5 * k;
     let tx = 26.0 * k;
-    let cx_copy = (w - 26.0 * k).max(tx);
+    let rx = (w - 26.0 * k).max(tx);
     let px = mx as f32 + 0.5;
     let py = my as f32 + 0.5;
-    let clamped_x = px.clamp(tx, cx_copy);
+    let clamped_x = px.clamp(tx, rx);
     let dist = (px - clamped_x).hypot(py - cy);
     if dist > pill_r + 2.0 * k {
         return HoverZone::None;
     }
-    if px < w * 0.5 {
-        HoverZone::Translate
+    if !has_natural {
+        if px < w * 0.5 {
+            HoverZone::Translate
+        } else {
+            HoverZone::Copy
+        }
     } else {
-        HoverZone::Copy
+        let cx_copy = w * 0.5;
+        let div1 = (tx + cx_copy) * 0.5;
+        let div2 = (cx_copy + rx) * 0.5;
+        if px < div1 {
+            HoverZone::Translate
+        } else if px < div2 {
+            HoverZone::Copy
+        } else {
+            HoverZone::Natural
+        }
     }
+}
+
+/// Pure hit-test mapping client-area pixel `(mx, my)` inside a 2-button `win_w x win_h` capsule.
+pub fn hit_test_hover_pill(mx: i32, my: i32, win_w: i32, win_h: i32) -> HoverZone {
+    hit_test_hover_pill_with_natural(mx, my, win_w, win_h, false)
 }
 
 /// State machine for the compact floating two-button selection capsule.
@@ -480,13 +505,14 @@ mod native_hover {
     };
 
     use super::{
-        ease_out_cubic, hit_test_hover_pill, HoverZone, AUTO_HIDE_MS, COPY_FEEDBACK_MS,
-        LEAVE_HIDE_MS, MIN_DWELL_MS,
+        ease_out_cubic, hit_test_hover_pill_with_natural, HoverZone, AUTO_HIDE_MS,
+        COPY_FEEDBACK_MS, LEAVE_HIDE_MS, MIN_DWELL_MS,
     };
-    use crate::models::{AppEvent, ThemeMode};
+    use crate::lang::{is_english_sentence_query, resolve_language_pair};
+    use crate::models::{AppEvent, LangCode, ThemeMode};
     use crate::platform::clipboard::set_clipboard_text;
     use crate::platform::screen::{
-        compute_hover_pill_rect, ensure_per_monitor_dpi_aware_thread,
+        compute_hover_pill_rect_for_buttons, ensure_per_monitor_dpi_aware_thread,
     };
 
     const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -522,6 +548,7 @@ mod native_hover {
         win_y: i32,
         win_w: i32,
         win_h: i32,
+        has_natural: bool,
         dwell_ms: u32,
         theme: ThemeMode,
         hovered_zone: HoverZone,
@@ -562,6 +589,23 @@ mod native_hover {
             (self.wake_ui)();
         }
 
+        unsafe fn fire_natural(&mut self, hwnd: HWND) {
+            if self.fired || !self.visible {
+                return;
+            }
+            self.fired = true;
+            let text = self.text.clone();
+            let px = self.win_x;
+            let py = self.win_y;
+            self.hide_now(hwnd);
+            let _ = self.tx.send(AppEvent::HoverNaturalTriggered {
+                text,
+                physical_x: px,
+                physical_y: py,
+            });
+            (self.wake_ui)();
+        }
+
         unsafe fn fire_copy(&mut self, hwnd: HWND) {
             if self.fired || !self.visible {
                 return;
@@ -589,6 +633,7 @@ mod native_hover {
                 self.hovered_zone,
                 eased,
                 self.copied,
+                self.has_natural,
             );
             update_layered_bgra(hwnd, self.win_x, self.win_y, w as i32, h as i32, &pixels);
         }
@@ -619,7 +664,14 @@ mod native_hover {
             self.dwell_progress = 0.0;
             self.hover_started_at = None;
 
-            let (wx, wy, w_px, h_px) = compute_hover_pill_rect(self.physical_x, self.physical_y);
+            let auto_pair = resolve_language_pair(&self.text, LangCode::Auto, LangCode::Auto);
+            self.has_natural = is_english_sentence_query(&self.text, Some(auto_pair));
+
+            let (wx, wy, w_px, h_px) = compute_hover_pill_rect_for_buttons(
+                self.physical_x,
+                self.physical_y,
+                self.has_natural,
+            );
             self.win_x = wx;
             self.win_y = wy;
             self.win_w = w_px;
@@ -659,7 +711,8 @@ mod native_hover {
                 }
             }
 
-            let new_zone = hit_test_hover_pill(mx, my, self.win_w, self.win_h);
+            let new_zone =
+                hit_test_hover_pill_with_natural(mx, my, self.win_w, self.win_h, self.has_natural);
             if new_zone == self.hovered_zone {
                 return;
             }
@@ -678,7 +731,7 @@ mod native_hover {
                     );
                     let _ = SetTimer(hwnd, TIMER_ANIM, 16, None);
                 }
-                HoverZone::Copy => {
+                HoverZone::Copy | HoverZone::Natural => {
                     self.hover_started_at = None;
                     if !self.copied {
                         let _ = KillTimer(hwnd, TIMER_AUTO_HIDE);
@@ -726,9 +779,11 @@ mod native_hover {
             if !self.visible || self.fired {
                 return;
             }
-            match hit_test_hover_pill(mx, my, self.win_w, self.win_h) {
+            match hit_test_hover_pill_with_natural(mx, my, self.win_w, self.win_h, self.has_natural)
+            {
                 HoverZone::Translate => self.fire_trigger(hwnd),
                 HoverZone::Copy => self.fire_copy(hwnd),
+                HoverZone::Natural => self.fire_natural(hwnd),
                 HoverZone::None => {}
             }
         }
@@ -861,8 +916,18 @@ mod native_hover {
         (pax - bax * h).hypot(pay - bay * h)
     }
 
-    /// Render a 2x2 supersampled premultiplied BGRA two-button floating capsule (Translate + Copy)
-    /// at `width x height` physical pixels.
+    #[inline]
+    fn inside_four_point_star(u: f32, v: f32, cx: f32, cy: f32, radius: f32) -> bool {
+        let dx = (u - cx).abs() / radius;
+        let dy = (v - cy).abs() / radius;
+        if dx > 1.0 || dy > 1.0 {
+            return false;
+        }
+        dx.powf(0.62) + dy.powf(0.62) <= 1.0
+    }
+
+    /// Render a 2x2 supersampled premultiplied BGRA floating capsule (2-button Translate + Copy,
+    /// or 3-button Translate + Copy + Natural EN sparkle) at `width x height` physical pixels.
     pub(crate) fn render_hover_pill_bgra(
         width: usize,
         height: usize,
@@ -870,6 +935,7 @@ mod native_hover {
         hovered_zone: HoverZone,
         eased_progress: f32,
         copied: bool,
+        has_natural: bool,
     ) -> Vec<u8> {
         let mut out = vec![0u8; width * height * 4];
         let w = width as f32;
@@ -878,8 +944,15 @@ mod native_hover {
         let cy = h * 0.5;
         let pill_r = 19.5 * k;
         let tx = 26.0 * k;
-        let cx_copy = (w - 26.0 * k).max(tx);
-        let mid_x = w * 0.5;
+        let rx = (w - 26.0 * k).max(tx);
+        let cx_copy = if has_natural { w * 0.5 } else { rx };
+        let cx_nat = rx;
+        let div1_x = if has_natural {
+            (tx + cx_copy) * 0.5
+        } else {
+            w * 0.5
+        };
+        let div2_x = (cx_copy + cx_nat) * 0.5;
         let btn_r = 16.0 * k;
 
         let (
@@ -934,10 +1007,11 @@ mod native_hover {
         let seal_cobalt = (30.0_f32, 78.0_f32, 216.0_f32);
         let tr_hovered = hovered_zone == HoverZone::Translate;
         let cp_hovered = hovered_zone == HoverZone::Copy;
+        let nat_hovered = has_natural && hovered_zone == HoverZone::Natural;
 
         let outer_border_rgb = if tr_hovered {
             cobalt_border
-        } else if copied {
+        } else if copied || nat_hovered {
             jade_border
         } else {
             border_neutral
@@ -950,6 +1024,9 @@ mod native_hover {
         let copy_icon_half = (if cp_hovered || copied { 10.4_f32 } else { 10.0_f32 }) * k;
         let copy_icon_size = copy_icon_half * 2.0;
 
+        let nat_icon_half = (if nat_hovered { 10.8_f32 } else { 10.2_f32 }) * k;
+        let nat_icon_size = nat_icon_half * 2.0;
+
         let shadow_y = 1.8_f32 * k;
         let shadow_spread = 5.0_f32 * k;
         let border_w = (1.25_f32 * k).max(1.0);
@@ -960,7 +1037,7 @@ mod native_hover {
         let arc_half_w = (1.5_f32 * k).max(1.1);
 
         let sample = |px: f32, py: f32| -> (f32, f32, f32, f32) {
-            let clamped_x = px.clamp(tx, cx_copy);
+            let clamped_x = px.clamp(tx, rx);
             let capsule_dist = (px - clamped_x).hypot(py - cy);
 
             // Soft feathered ambient drop shadow outside the capsule
@@ -984,12 +1061,13 @@ mod native_hover {
                 panel_bg
             };
 
-            // Center hairline vertical divider
-            if capsule_dist < pill_r - border_w
-                && (px - mid_x).abs() <= divider_half_w
-                && (py - cy).abs() <= divider_half_h
-            {
-                (r, g, b) = divider_rgb;
+            // Hairline vertical divider(s)
+            if capsule_dist < pill_r - border_w && (py - cy).abs() <= divider_half_h {
+                if (px - div1_x).abs() <= divider_half_w
+                    || (has_natural && (px - div2_x).abs() <= divider_half_w)
+                {
+                    (r, g, b) = divider_rgb;
+                }
             }
 
             // ---- Left button: Translate (Glossa seal + hover tint + dwell arc) ----
@@ -1043,7 +1121,7 @@ mod native_hover {
                 }
             }
 
-            // ---- Right button: Copy (two overlapping sheets -> jade checkmark on click) ----
+            // ---- Middle/Right button: Copy (two overlapping sheets -> jade checkmark on click) ----
             let cp_dx = px - cx_copy;
             let cp_dy = py - cy;
             let cp_dist = cp_dx.hypot(cp_dy);
@@ -1078,6 +1156,32 @@ mod native_hover {
                             } else {
                                 ink_secondary
                             };
+                        }
+                    }
+                }
+            }
+
+            // ---- Right button (English sentences only): Natural English sparkle glyph ----
+            if has_natural {
+                let nat_dx = px - cx_nat;
+                let nat_dy = py - cy;
+                let nat_dist = nat_dx.hypot(nat_dy);
+                if nat_dist <= btn_r {
+                    if nat_hovered {
+                        (r, g, b) = if nat_dist >= btn_r - btn_rim_w {
+                            jade_border
+                        } else {
+                            jade_soft
+                        };
+                    }
+
+                    let u = (px - (cx_nat - nat_icon_half)) / nat_icon_size;
+                    let v = (py - (cy - nat_icon_half)) / nat_icon_size;
+                    if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+                        let on_sparkle = inside_four_point_star(u, v, 0.43, 0.56, 0.35)
+                            || inside_four_point_star(u, v, 0.77, 0.24, 0.16);
+                        if on_sparkle {
+                            (r, g, b) = jade_rgb;
                         }
                     }
                 }
@@ -1303,6 +1407,7 @@ mod native_hover {
                         win_y: 0,
                         win_w: DEFAULT_PILL_WIN_W,
                         win_h: DEFAULT_PILL_WIN_H,
+                        has_natural: false,
                         dwell_ms: 150,
                         theme: ThemeMode::Light,
                         hovered_zone: HoverZone::None,
@@ -1462,10 +1567,42 @@ mod tests {
         assert_eq!(hit_test_hover_pill(73, 0, 74, 42), HoverZone::None);
         assert_eq!(hit_test_hover_pill(-1, 21, 74, 42), HoverZone::None);
 
-        // 2.0x: 148x84
+        // 2.0x: 148x84 (2-button)
         assert_eq!(hit_test_hover_pill(42, 42, 148, 84), HoverZone::Translate);
         assert_eq!(hit_test_hover_pill(106, 42, 148, 84), HoverZone::Copy);
         assert_eq!(hit_test_hover_pill(2, 2, 148, 84), HoverZone::None);
+
+        // 1.0x: 108x42 (3-button: Translate | Copy | Natural)
+        assert_eq!(
+            hit_test_hover_pill_with_natural(21, 21, 108, 42, true),
+            HoverZone::Translate
+        );
+        assert_eq!(
+            hit_test_hover_pill_with_natural(54, 21, 108, 42, true),
+            HoverZone::Copy
+        );
+        assert_eq!(
+            hit_test_hover_pill_with_natural(87, 21, 108, 42, true),
+            HoverZone::Natural
+        );
+        assert_eq!(
+            hit_test_hover_pill_with_natural(0, 0, 108, 42, true),
+            HoverZone::None
+        );
+
+        // 2.0x: 216x84 (3-button)
+        assert_eq!(
+            hit_test_hover_pill_with_natural(42, 42, 216, 84, true),
+            HoverZone::Translate
+        );
+        assert_eq!(
+            hit_test_hover_pill_with_natural(108, 42, 216, 84, true),
+            HoverZone::Copy
+        );
+        assert_eq!(
+            hit_test_hover_pill_with_natural(174, 42, 216, 84, true),
+            HoverZone::Natural
+        );
     }
 
     #[cfg(windows)]
@@ -1478,6 +1615,7 @@ mod tests {
             HoverZone::None,
             0.0,
             false,
+            false,
         );
         let copied = native_hover::render_hover_pill_bgra(
             74,
@@ -1486,6 +1624,7 @@ mod tests {
             HoverZone::Copy,
             0.0,
             true,
+            false,
         );
         assert_eq!(normal.len(), 74 * 42 * 4);
         assert_eq!(copied.len(), 74 * 42 * 4);
@@ -1499,6 +1638,32 @@ mod tests {
         assert_eq!(cp_a, 255);
         // Copy feedback state visually differs from normal state
         assert_ne!(normal, copied);
+
+        // 3-button mode (108x42): Translate | Copy | Natural EN sparkle
+        let three_idle = native_hover::render_hover_pill_bgra(
+            108,
+            42,
+            ThemeMode::Dark,
+            HoverZone::None,
+            0.0,
+            false,
+            true,
+        );
+        let three_nat_hover = native_hover::render_hover_pill_bgra(
+            108,
+            42,
+            ThemeMode::Dark,
+            HoverZone::Natural,
+            0.0,
+            false,
+            true,
+        );
+        assert_eq!(three_idle.len(), 108 * 42 * 4);
+        assert_eq!(three_idle[3], 0);
+        assert_eq!(three_idle[(21 * 108 + 21) * 4 + 3], 255);
+        assert_eq!(three_idle[(21 * 108 + 54) * 4 + 3], 255);
+        assert_eq!(three_idle[(21 * 108 + 87) * 4 + 3], 255);
+        assert_ne!(three_idle, three_nat_hover);
     }
 
     #[cfg(windows)]
@@ -1519,7 +1684,8 @@ mod tests {
             get_clipboard_text, has_clipboard_text, set_clipboard_text,
         };
         use crate::platform::screen::{
-            compute_hover_pill_rect, ensure_per_monitor_dpi_aware_process,
+            compute_hover_pill_rect, compute_hover_pill_rect_for_buttons,
+            ensure_per_monitor_dpi_aware_process,
         };
 
         ensure_per_monitor_dpi_aware_process();
@@ -1536,9 +1702,10 @@ mod tests {
         let hwnd = HWND(handle.hwnd_raw() as *mut c_void);
         assert!(!hwnd.0.is_null(), "NativeHoverPill should create a valid HWND");
 
+        // Single word => 2-button pill
         for (px, py) in [(1200, 700), (3000, 500), (400, 2000), (-600, 2200)] {
             let (exp_x, exp_y, exp_w, exp_h) = compute_hover_pill_rect(px, py);
-            handle.show_for_selection("test sentence".to_string(), px, py, 150, ThemeMode::Light);
+            handle.show_for_selection("serendipity".to_string(), px, py, 150, ThemeMode::Light);
             thread::sleep(Duration::from_millis(60));
 
             let mut r = RECT::default();
@@ -1553,13 +1720,25 @@ mod tests {
             );
         }
 
-        // Clicking the right (Copy) icon copies the selected text to clipboard without triggering translate
-        let (_, _, w_px, h_px) = compute_hover_pill_rect(1200, 700);
+        // English sentence => 3-button pill (Translate | Copy | Natural EN)
+        let (exp3_x, exp3_y, exp3_w, exp3_h) = compute_hover_pill_rect_for_buttons(1200, 700, true);
         let sample_copy = format!("Glossa copy button {}", Uuid::new_v4().simple());
         handle.show_for_selection(sample_copy.clone(), 1200, 700, 150, ThemeMode::Light);
         thread::sleep(Duration::from_millis(60));
-        let copy_x = (w_px * 3) / 4;
-        let center_y = h_px / 2;
+        let mut r3 = RECT::default();
+        unsafe {
+            assert!(IsWindowVisible(hwnd).as_bool());
+            GetWindowRect(hwnd, &mut r3).expect("GetWindowRect should succeed");
+        }
+        assert_eq!(
+            (r3.left, r3.top, r3.right - r3.left, r3.bottom - r3.top),
+            (exp3_x, exp3_y, exp3_w, exp3_h),
+            "3-button pill rect mismatch for English sentence"
+        );
+
+        // Clicking the middle (Copy) icon in 3-button mode copies text without triggering translate
+        let copy_x = exp3_w / 2;
+        let center_y = exp3_h / 2;
         let copy_lparam = LPARAM((((center_y as u16) as isize) << 16) | ((copy_x as u16) as isize));
         unsafe {
             let _ = SendMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(0), copy_lparam);
@@ -1574,10 +1753,30 @@ mod tests {
             "clicking Copy button must not trigger translation"
         );
 
+        // Clicking the right (Natural EN) icon emits AppEvent::HoverNaturalTriggered and hides pill
+        handle.show_for_selection("I very like this.".to_string(), 1200, 700, 150, ThemeMode::Dark);
+        thread::sleep(Duration::from_millis(60));
+        let nat_x = (exp3_w * 5) / 6;
+        let nat_lparam = LPARAM((((center_y as u16) as isize) << 16) | ((nat_x as u16) as isize));
+        unsafe {
+            let _ = SendMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(0), nat_lparam);
+        }
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(AppEvent::HoverNaturalTriggered { text, .. }) => {
+                assert_eq!(text, "I very like this.")
+            }
+            other => {
+                panic!("expected HoverNaturalTriggered after clicking Natural EN, got {other:?}")
+            }
+        }
+        unsafe {
+            assert!(!IsWindowVisible(hwnd).as_bool());
+        }
+
         // Clicking the left (Translate) icon emits AppEvent::HoverTriggered and hides the pill
         handle.show_for_selection("translate me".to_string(), 1200, 700, 150, ThemeMode::Dark);
         thread::sleep(Duration::from_millis(60));
-        let tr_x = w_px / 4;
+        let tr_x = exp3_w / 6;
         let tr_lparam = LPARAM((((center_y as u16) as isize) << 16) | ((tr_x as u16) as isize));
         unsafe {
             let _ = SendMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(0), tr_lparam);

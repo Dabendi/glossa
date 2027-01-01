@@ -20,6 +20,7 @@ use crate::models::RgbaImageData;
 const DIB_BI_RGB: u32 = 0;
 const CLAMP_MARGIN_PX: i32 = 10;
 pub const HOVER_PILL_BASE_WIDTH_PX: f32 = 74.0;
+pub const HOVER_PILL_THREE_BTN_WIDTH_PX: f32 = 108.0;
 pub const HOVER_PILL_BASE_HEIGHT_PX: f32 = 42.0;
 pub const HOVER_PILL_BASE_LOGICAL_PX: f32 = HOVER_PILL_BASE_HEIGHT_PX;
 pub const HOVER_PILL_BASE_OFFSET_Y: f32 = 10.0;
@@ -344,6 +345,31 @@ pub fn clamp_window_position(
 }
 
 /// Pure helper computing the DPI-scaled physical `(wx, wy, width_px, height_px)` for the
+/// hover capsule (2-button or 3-button) placed right next to selection anchor `(px, py)`
+/// inside `work_area`.
+pub fn compute_hover_pill_rect_for_buttons_in_area(
+    px: i32,
+    py: i32,
+    scale: f32,
+    work_area: (i32, i32, i32, i32),
+    three_buttons: bool,
+) -> (i32, i32, i32, i32) {
+    let s = scale.clamp(0.75, 4.0);
+    let base_w = if three_buttons {
+        HOVER_PILL_THREE_BTN_WIDTH_PX
+    } else {
+        HOVER_PILL_BASE_WIDTH_PX
+    };
+    let max_w = if three_buttons { 432.0 } else { 296.0 };
+    let width_px = (base_w * s).round().clamp(64.0, max_w) as i32;
+    let height_px = (HOVER_PILL_BASE_HEIGHT_PX * s).round().clamp(36.0, 168.0) as i32;
+    let offset_y = (HOVER_PILL_BASE_OFFSET_Y * s).round().clamp(8.0, 48.0) as i32;
+    let (wx, wy) =
+        clamp_window_position_in_area(px, py, width_px, height_px, offset_y, true, work_area);
+    (wx, wy, width_px, height_px)
+}
+
+/// Pure helper computing the DPI-scaled physical `(wx, wy, width_px, height_px)` for the
 /// two-button hover capsule (Translate + Copy) placed right next to selection anchor `(px, py)`
 /// inside `work_area`.
 pub fn compute_hover_pill_rect_in_area(
@@ -352,21 +378,25 @@ pub fn compute_hover_pill_rect_in_area(
     scale: f32,
     work_area: (i32, i32, i32, i32),
 ) -> (i32, i32, i32, i32) {
-    let s = scale.clamp(0.75, 4.0);
-    let width_px = (HOVER_PILL_BASE_WIDTH_PX * s).round().clamp(64.0, 296.0) as i32;
-    let height_px = (HOVER_PILL_BASE_HEIGHT_PX * s).round().clamp(36.0, 168.0) as i32;
-    let offset_y = (HOVER_PILL_BASE_OFFSET_Y * s).round().clamp(8.0, 48.0) as i32;
-    let (wx, wy) =
-        clamp_window_position_in_area(px, py, width_px, height_px, offset_y, true, work_area);
-    (wx, wy, width_px, height_px)
+    compute_hover_pill_rect_for_buttons_in_area(px, py, scale, work_area, false)
+}
+
+/// Compute the DPI-scaled physical `(wx, wy, width_px, height_px)` for the hover capsule
+/// (2-button or 3-button) on the monitor containing `(px, py)`.
+pub fn compute_hover_pill_rect_for_buttons(
+    px: i32,
+    py: i32,
+    three_buttons: bool,
+) -> (i32, i32, i32, i32) {
+    let work_area = monitor_work_area_for_point(px, py);
+    let scale = monitor_scale_factor_for_point(px, py).unwrap_or(1.0);
+    compute_hover_pill_rect_for_buttons_in_area(px, py, scale, work_area, three_buttons)
 }
 
 /// Compute the DPI-scaled physical `(wx, wy, width_px, height_px)` for the two-button hover
 /// capsule on the monitor containing `(px, py)`.
 pub fn compute_hover_pill_rect(px: i32, py: i32) -> (i32, i32, i32, i32) {
-    let work_area = monitor_work_area_for_point(px, py);
-    let scale = monitor_scale_factor_for_point(px, py).unwrap_or(1.0);
-    compute_hover_pill_rect_in_area(px, py, scale, work_area)
+    compute_hover_pill_rect_for_buttons(px, py, false)
 }
 
 #[cfg(test)]
@@ -482,6 +512,16 @@ mod tests {
         assert_eq!(
             compute_hover_pill_rect_in_area(400, 1460, 2.0, mon2),
             (326, 1480, 148, 84)
+        );
+
+        // 3-button mode (Translate + Copy + Natural EN): 108x42 at 1.0x, 216x84 at 2.0x
+        assert_eq!(
+            compute_hover_pill_rect_for_buttons_in_area(1200, 700, 1.0, mon0, true),
+            (1146, 648, 108, 42)
+        );
+        assert_eq!(
+            compute_hover_pill_rect_for_buttons_in_area(-600, 2200, 2.0, mon2, true),
+            (-708, 2096, 216, 84)
         );
     }
 }

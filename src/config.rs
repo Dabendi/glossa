@@ -7,10 +7,14 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::models::{AppConfig, ThemeMode, UiLanguage};
+use crate::models::{
+    AppConfig, LiveAudioSource, SpeechEngineKind, ThemeMode, TranslationService,
+};
 
 const DEFAULT_BASE_URL: &str = "https://api.deepseek.com";
 const DEFAULT_MODEL: &str = "deepseek-chat";
+const DEFAULT_STT_BASE_URL: &str = "https://api.groq.com/openai/v1";
+const DEFAULT_STT_MODEL: &str = "whisper-large-v3-turbo";
 const ENV_FILENAME: &str = ".env";
 const SETTINGS_FILENAME: &str = "glossa_settings.json";
 
@@ -18,17 +22,15 @@ fn has_config_marker(dir: &Path) -> bool {
     dir.join(ENV_FILENAME).is_file() || dir.join(SETTINGS_FILENAME).is_file()
 }
 
-fn has_repo_marker(dir: &Path) -> bool {
-    dir.join("Cargo.toml").is_file() || dir.join(".env.example").is_file()
-}
-
 /// Resolve the Glossa project/config root directory.
 ///
 /// Checks, in order:
-/// 1. Current executable's directory (for portable deployments)
-/// 2. Ancestors of `exe_dir` only when running from a Cargo `target/` directory (stopping at the
-///    crate root marked by `Cargo.toml` / `.env.example`, never escaping into unrelated parent folders)
+/// 1. Current executable's parent directory
+/// 2. Current executable's grandparent directory
 /// 3. Current working directory
+/// 4. Parent of current working directory
+/// 5. Up to 4 ancestors of the executable directory (so `glossa-rs/target/release/glossa-rs.exe`
+///    automatically finds `translator-dev/.env` and `glossa_settings.json` even on Windows auto-start)
 ///
 /// Falls back to the current working directory if no marker file is found.
 pub fn resolve_project_root() -> PathBuf {
@@ -47,40 +49,35 @@ pub fn resolve_project_root() -> PathBuf {
 
     if let Some(ref dir) = exe_dir {
         push_unique(dir.clone());
-        let inside_target = dir.components().any(|c| {
-            c.as_os_str()
-                .to_str()
-                .is_some_and(|s| s.eq_ignore_ascii_case("target"))
-        });
-        if inside_target {
-            let mut cursor = dir.as_path();
-            for _ in 0..4 {
-                if let Some(parent) = cursor.parent() {
-                    if has_repo_marker(parent) {
-                        push_unique(parent.to_path_buf());
-                        break;
-                    }
-                    cursor = parent;
-                } else {
-                    break;
-                }
-            }
+        if let Some(parent) = dir.parent() {
+            push_unique(parent.to_path_buf());
         }
     }
 
     let cwd = std::env::current_dir().ok();
     if let Some(ref dir) = cwd {
         push_unique(dir.clone());
-    }
-
-    for dir in &candidates {
-        if has_config_marker(dir) {
-            return dir.clone();
+        if let Some(parent) = dir.parent() {
+            push_unique(parent.to_path_buf());
         }
     }
-    for dir in &candidates {
-        if has_repo_marker(dir) {
-            return dir.clone();
+
+    // Also inspect deeper ancestors of exe_dir (e.g. target/release -> target -> glossa-rs -> workspace root).
+    if let Some(ref dir) = exe_dir {
+        let mut cursor = dir.as_path();
+        for _ in 0..4 {
+            if let Some(parent) = cursor.parent() {
+                push_unique(parent.to_path_buf());
+                cursor = parent;
+            } else {
+                break;
+            }
+        }
+    }
+
+    for dir in candidates {
+        if has_config_marker(&dir) {
+            return dir;
         }
     }
 
@@ -219,17 +216,6 @@ fn parse_theme(value: Option<&Value>, default: ThemeMode) -> ThemeMode {
     }
 }
 
-fn parse_ui_language(value: Option<&Value>, default: UiLanguage) -> UiLanguage {
-    match value {
-        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
-            "en" | "en-us" | "en-gb" | "english" => UiLanguage::En,
-            "zh" | "zh-cn" | "zh-hans" | "cn" | "chinese" => UiLanguage::Zh,
-            _ => default,
-        },
-        _ => default,
-    }
-}
-
 /// Load `AppConfig` from `.env` (with `std::env::var` fallback) and `glossa_settings.json`.
 pub fn load_config(env_path: Option<&Path>, settings_path: Option<&Path>) -> AppConfig {
     let root = if env_path.is_none() || settings_path.is_none() {
@@ -253,15 +239,15 @@ pub fn load_config(env_path: Option<&Path>, settings_path: Option<&Path>) -> App
         HashMap::new()
     };
 
-    let deepseek_api_key = read_env_value(&env_map, "DEEPSEEK_API_KEY", "");
-    let default_enable_deepseek = !deepseek_api_key.is_empty();
     let mut cfg = AppConfig {
-        deepseek_api_key,
+        deepseek_api_key: read_env_value(&env_map, "DEEPSEEK_API_KEY", ""),
         deepseek_base_url: read_env_value(&env_map, "DEEPSEEK_BASE_URL", DEFAULT_BASE_URL),
         deepseek_model: read_env_value(&env_map, "DEEPSEEK_MODEL", DEFAULT_MODEL),
         youdao_app_key: read_env_value(&env_map, "YOUDAO_APP_KEY", ""),
         youdao_app_secret: read_env_value(&env_map, "YOUDAO_APP_SECRET", ""),
-        enable_deepseek: default_enable_deepseek,
+        stt_api_key: read_env_value(&env_map, "STT_API_KEY", ""),
+        stt_base_url: read_env_value(&env_map, "STT_BASE_URL", DEFAULT_STT_BASE_URL),
+        stt_model: read_env_value(&env_map, "STT_MODEL", DEFAULT_STT_MODEL),
         ..AppConfig::default()
     };
 
@@ -274,7 +260,6 @@ pub fn load_config(env_path: Option<&Path>, settings_path: Option<&Path>) -> App
                     parse_u32(data.get("hover_dwell_ms"), cfg.hover_dwell_ms, 0);
                 cfg.auto_start = parse_bool(data.get("auto_start"), cfg.auto_start);
                 cfg.theme = parse_theme(data.get("theme"), cfg.theme);
-                cfg.ui_language = parse_ui_language(data.get("ui_language"), cfg.ui_language);
                 cfg.enable_deepseek = parse_bool(data.get("enable_deepseek"), cfg.enable_deepseek);
                 cfg.enable_youdao = parse_bool(data.get("enable_youdao"), cfg.enable_youdao);
                 cfg.enable_google = parse_bool(data.get("enable_google"), cfg.enable_google);
@@ -299,6 +284,7 @@ pub fn load_config(env_path: Option<&Path>, settings_path: Option<&Path>) -> App
                     data.get("auto_translate_screenshot"),
                     cfg.auto_translate_screenshot,
                 );
+                cfg.pin_by_default = parse_bool(data.get("pin_by_default"), cfg.pin_by_default);
                 cfg.popover_width =
                     parse_u32(data.get("popover_width"), cfg.popover_width, 360).clamp(360, 1000);
                 let raw_h = parse_u32(data.get("popover_height"), cfg.popover_height, 0);
@@ -307,6 +293,31 @@ pub fn load_config(env_path: Option<&Path>, settings_path: Option<&Path>) -> App
                 } else {
                     raw_h.clamp(300, 900)
                 };
+                cfg.enable_live_speech =
+                    parse_bool(data.get("enable_live_speech"), cfg.enable_live_speech);
+                cfg.live_speech_auto_listen = parse_bool(
+                    data.get("live_speech_auto_listen"),
+                    cfg.live_speech_auto_listen,
+                );
+                if let Some(Value::String(src)) = data.get("live_speech_source") {
+                    cfg.live_speech_source = LiveAudioSource::from_str_lossy(src);
+                }
+                if let Some(Value::String(eng)) = data.get("live_speech_engine") {
+                    cfg.live_speech_engine = SpeechEngineKind::from_str_lossy(eng);
+                }
+                if let Some(Value::String(tr)) = data.get("live_speech_translator") {
+                    cfg.live_speech_translator = TranslationService::from_str_lossy(tr);
+                }
+                cfg.live_speech_subtitle_bar = parse_bool(
+                    data.get("live_speech_subtitle_bar"),
+                    cfg.live_speech_subtitle_bar,
+                );
+                if let Some(Value::String(live_hotkey)) = data.get("live_speech_hotkey_display") {
+                    let trimmed = live_hotkey.trim();
+                    if !trimmed.is_empty() {
+                        cfg.live_speech_hotkey_display = trimmed.to_string();
+                    }
+                }
             }
         }
     }
@@ -435,12 +446,32 @@ pub fn save_config(
         }
     };
 
-    let env_updates: [(&str, String); 5] = [
+    let stt_base_url = {
+        let trimmed = cfg.stt_base_url.trim();
+        if trimmed.is_empty() {
+            DEFAULT_STT_BASE_URL.to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let stt_model = {
+        let trimmed = cfg.stt_model.trim();
+        if trimmed.is_empty() {
+            DEFAULT_STT_MODEL.to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+
+    let env_updates: [(&str, String); 8] = [
         ("DEEPSEEK_API_KEY", cfg.deepseek_api_key.trim().to_string()),
         ("DEEPSEEK_BASE_URL", base_url),
         ("DEEPSEEK_MODEL", model),
         ("YOUDAO_APP_KEY", cfg.youdao_app_key.trim().to_string()),
         ("YOUDAO_APP_SECRET", cfg.youdao_app_secret.trim().to_string()),
+        ("STT_API_KEY", cfg.stt_api_key.trim().to_string()),
+        ("STT_BASE_URL", stt_base_url),
+        ("STT_MODEL", stt_model),
     ];
 
     let updated_env = update_dotenv_content(&existing_env, &env_updates);
@@ -463,7 +494,6 @@ pub fn save_config(
         "hover_dwell_ms": cfg.hover_dwell_ms,
         "auto_start": cfg.auto_start,
         "theme": cfg.theme.as_str(),
-        "ui_language": cfg.ui_language.as_str(),
         "enable_deepseek": cfg.enable_deepseek,
         "enable_youdao": cfg.enable_youdao,
         "enable_google": cfg.enable_google,
@@ -473,8 +503,16 @@ pub fn save_config(
         "screenshot_hotkey_display": cfg.screenshot_hotkey_display,
         "font_size": cfg.font_size.clamp(11, 22),
         "auto_translate_screenshot": cfg.auto_translate_screenshot,
+        "pin_by_default": cfg.pin_by_default,
         "popover_width": cfg.popover_width.clamp(360, 1000),
         "popover_height": clamped_height,
+        "enable_live_speech": cfg.enable_live_speech,
+        "live_speech_auto_listen": cfg.live_speech_auto_listen,
+        "live_speech_source": cfg.live_speech_source.as_str(),
+        "live_speech_engine": cfg.live_speech_engine.as_str(),
+        "live_speech_translator": cfg.live_speech_translator.as_str(),
+        "live_speech_subtitle_bar": cfg.live_speech_subtitle_bar,
+        "live_speech_hotkey_display": cfg.live_speech_hotkey_display,
     });
 
     let mut json_text = serde_json::to_string_pretty(&settings_payload)
@@ -531,7 +569,6 @@ mod tests {
             hover_dwell_ms: 250,
             auto_start: true,
             theme: ThemeMode::Dark,
-            ui_language: UiLanguage::En,
             enable_deepseek: true,
             enable_youdao: false,
             enable_google: true,
@@ -541,8 +578,19 @@ mod tests {
             screenshot_hotkey_display: "Ctrl+Shift+S".to_string(),
             font_size: 16,
             auto_translate_screenshot: false,
+            pin_by_default: true,
             popover_width: 520,
             popover_height: 480,
+            enable_live_speech: true,
+            live_speech_auto_listen: false,
+            live_speech_source: LiveAudioSource::Microphone,
+            live_speech_engine: SpeechEngineKind::CloudOpenAi,
+            live_speech_translator: TranslationService::DeepSeek,
+            live_speech_subtitle_bar: true,
+            live_speech_hotkey_display: "Ctrl+Shift+L".to_string(),
+            stt_api_key: "gsk-test-stt-key".to_string(),
+            stt_base_url: "https://api.openai.com/v1".to_string(),
+            stt_model: "gpt-4o-mini-transcribe".to_string(),
         };
 
         save_config(&cfg, Some(&tmp_env), Some(&tmp_settings)).unwrap();
@@ -569,8 +617,11 @@ mod tests {
         assert!(loaded.enable_hover_icon);
         assert_eq!(loaded.hover_dwell_ms, 150);
         assert_eq!(loaded.font_size, 14);
+        assert!(!loaded.pin_by_default);
         assert_eq!(loaded.popover_width, 436);
         assert_eq!(loaded.popover_height, 0);
+        assert!(!loaded.enable_live_speech);
+        assert_eq!(loaded.live_speech_translator, TranslationService::DeepSeek);
 
         // Saving creates .env if absent
         let mut to_save = AppConfig::default();
@@ -597,7 +648,8 @@ mod tests {
                 "font_size": 99,
                 "popover_width": 100,
                 "popover_height": 120,
-                "auto_translate_screenshot": "yes"
+                "auto_translate_screenshot": "yes",
+                "pin_by_default": "true"
             }"#,
         )
         .unwrap();
@@ -610,6 +662,7 @@ mod tests {
         assert_eq!(loaded.popover_width, 360);
         assert_eq!(loaded.popover_height, 300);
         assert!(loaded.auto_translate_screenshot);
+        assert!(loaded.pin_by_default);
 
         // Height 0 stays 0 (auto-fit)
         fs::write(&tmp_settings, r#"{"popover_height": 0, "font_size": 4, "popover_width": 5000}"#)
@@ -635,36 +688,5 @@ mod tests {
             Some("https://api.deepseek.com")
         );
         assert_eq!(map.get("QUOTED_SPACES").map(String::as_str), Some("hello \"world\""));
-    }
-
-    #[test]
-    fn deepseek_default_enable_follows_api_key_presence() {
-        let tmp = TempDirGuard::new("glossa_cfg_ds_default");
-        let tmp_env = tmp.path().join(".env");
-        let tmp_settings = tmp.path().join("glossa_settings.json");
-
-        // Fresh user with no .env or settings: Chinese UI + Youdao & Bing free services on, DeepSeek off
-        let loaded_empty = load_config(Some(&tmp_env), Some(&tmp_settings));
-        assert_eq!(loaded_empty.ui_language, UiLanguage::Zh);
-        assert!(!loaded_empty.enable_deepseek);
-        assert!(loaded_empty.enable_youdao);
-        assert!(!loaded_empty.enable_google);
-        assert!(loaded_empty.enable_bing);
-        assert!(!loaded_empty.enable_mymemory);
-
-        // User provides DEEPSEEK_API_KEY in .env without settings override -> DeepSeek auto-enabled
-        fs::write(&tmp_env, "DEEPSEEK_API_KEY=sk-user-demo\n").unwrap();
-        let loaded_with_key = load_config(Some(&tmp_env), Some(&tmp_settings));
-        assert!(loaded_with_key.enable_deepseek);
-
-        // Explicit settings in glossa_settings.json override defaults
-        fs::write(
-            &tmp_settings,
-            r#"{"enable_deepseek": false, "ui_language": "en"}"#,
-        )
-        .unwrap();
-        let loaded_override = load_config(Some(&tmp_env), Some(&tmp_settings));
-        assert!(!loaded_override.enable_deepseek);
-        assert_eq!(loaded_override.ui_language, UiLanguage::En);
     }
 }

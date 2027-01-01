@@ -6,9 +6,7 @@ use egui::{
     Stroke, TextureHandle, TextureOptions, Ui, Vec2,
 };
 
-use crate::models::UiLanguage;
-use crate::ui::i18n::tr;
-
+const HINT_TEXT: &str = "Drag to capture text for translation  ·  Esc or Right-click to cancel";
 const MIN_SELECTION_PX: f32 = 8.0;
 
 const VEIL_COLOR: Color32 = Color32::from_rgba_premultiplied(5, 7, 12, 128);
@@ -139,7 +137,6 @@ pub fn render_screenshot_overlay(
     ctx: &Context,
     ui: &mut Ui,
     state: &mut ScreenshotOverlayState,
-    ui_lang: UiLanguage,
 ) -> Option<ScreenshotAction> {
     if !state.active {
         return None;
@@ -307,7 +304,7 @@ pub fn render_screenshot_overlay(
     }
 
     // Sleek floating top-center hint pill (auto-hides if selection overlaps it)
-    paint_hint_pill(painter, full_rect, active_sel, ui_lang);
+    paint_hint_pill(painter, full_rect, active_sel);
 
     None
 }
@@ -417,19 +414,9 @@ fn paint_size_badge(painter: &egui::Painter, bounds: Rect, sel: Rect, px_w: u32,
     );
 }
 
-fn paint_hint_pill(
-    painter: &egui::Painter,
-    bounds: Rect,
-    active_sel: Option<Rect>,
-    ui_lang: UiLanguage,
-) {
-    let hint = tr(
-        ui_lang,
-        "拖动框选需要识别翻译的区域  ·  按 Esc 或右键取消",
-        "Drag to capture text for translation  ·  Esc or Right-click to cancel",
-    );
+fn paint_hint_pill(painter: &egui::Painter, bounds: Rect, active_sel: Option<Rect>) {
     let font = FontId::proportional(12.0);
-    let galley = painter.layout_no_wrap(hint.to_owned(), font.clone(), PILL_TEXT);
+    let galley = painter.layout_no_wrap(HINT_TEXT.to_owned(), font.clone(), PILL_TEXT);
     let dot_space = 14.0;
     let pad_x = 15.0;
     let pad_y = 7.5;
@@ -458,7 +445,7 @@ fn paint_hint_pill(
     painter.text(
         Pos2::new(pill_rect.left() + pad_x + dot_space, pill_rect.center().y),
         Align2::LEFT_CENTER,
-        hint,
+        HINT_TEXT,
         font,
         PILL_TEXT,
     );

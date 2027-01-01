@@ -7,14 +7,15 @@ Works **out of the box with free translation services** (zero API keys required)
 ## Features
 
 - **5 Translation & Dictionary Services (freely toggleable)**
-  - **Youdao Dictionary** *(Free, enabled by default; optional OpenAPI v3)* — US/UK IPA phonetics, click-to-play pronunciation audio, part-of-speech definitions, exam tags, word forms, bilingual examples, and sentence translation.
-  - **Bing Translator** *(Free, enabled by default; no API key)* — Microsoft Bing neural translation with cached web session tokens (works directly worldwide without proxy).
-  - **Google Translate** *(Free, opt-in; no API key)* — Fast neural translation via POST with paragraph preservation.
-  - **MyMemory** *(Free, opt-in; no API key)* — Public REST translation API with automatic UTF-8 chunking for long text.
-  - **DeepSeek** *(Optional API key; auto-enabled when `DEEPSEEK_API_KEY` is set)* — Real-time SSE streaming contextual translation (`deepseek-chat` or any OpenAI-compatible model/base URL).
+  - **Youdao Dictionary** *(Free; optional OpenAPI v3)* — US/UK IPA phonetics, click-to-play pronunciation audio, part-of-speech definitions, exam tags, word forms, bilingual examples, and sentence translation.
+  - **Google Translate** *(Free; no API key)* — Fast neural translation via POST with paragraph preservation.
+  - **Bing Translator** *(Free; no API key)* — Microsoft Bing neural translation with cached web session tokens (works directly worldwide without proxy).
+  - **MyMemory** *(Free; no API key)* — Public REST translation API with automatic UTF-8 chunking for long text.
+  - **DeepSeek** *(Optional API key)* — Real-time SSE streaming contextual translation (`deepseek-chat` or any OpenAI-compatible model/base URL), **Natural English** rewrites (*Casual* / *Natural* / *Professional*, each with its own Copy button), and **DeepSeek Explain** sentence breakdowns.
   - Toggle any combination of services directly from the **quick-toggle bar in the popover** or in **Settings**. Turning a service on immediately translates the active query without re-running other services.
-- **Bilingual UI (简体中文 / English)**
-  - Defaults to **Simplified Chinese (`简体中文`)**, with one-click switching between **简体中文** and **English** from the popover (`中/EN`), **Settings → 界面语言 / UI language**, or the system tray menu.
+- **Opt-In Live Speech Transcription & Auto-Translation (`Ctrl+Alt+L`)**
+  - Disabled by default (`0 MB` extra RAM / `0%` CPU until enabled).
+  - Captures Windows system audio (WASAPI loopback for YouTube / desktop audio) or microphone input, using either the built-in pure-Rust **Moonshine ASR** (`candle-core` + `candle-nn`) or an optional OpenAI-compatible **Cloud STT** endpoint, with both an integrated transcript view and a floating **Subtitle Bar**.
 - **Instant Selection & Hotkey Translation**
   - **Hover trigger pill**: Select text with your mouse (drag or double-click) to summon a non-activating Win32 layered hover pill (`Translate` + `Copy`) with zero focus stealing.
   - **`Ctrl+Alt+D`**: Translate selected text anywhere on Windows (or open a ready-to-type popover).
@@ -22,7 +23,7 @@ Works **out of the box with free translation services** (zero API keys required)
   - **Auto-translate clipboard screenshots**: Optional toggle (`Auto Shot`) to automatically OCR and translate screenshots copied to the clipboard.
 - **Refined Native Windows Desktop UX**
   - Auto Chinese ↔ English detection with one-click direction cycling (`Auto` / `EN → 中文` / `中文 → EN`).
-  - Porcelain Light and Obsidian Slate Dark themes, adjustable reading font size (`11–22 px`), frameless resizing, balanced multi-band layout, pin-on-top, multi-monitor DPI awareness, and native `Shell_NotifyIconW` system tray.
+  - Porcelain Light and Obsidian Slate Dark themes, adjustable reading font size (`11–22 px`), frameless resizing, balanced multi-band layout, configurable **Pin window by default** (off by default), multi-monitor DPI awareness, and native `Shell_NotifyIconW` system tray.
   - Optional launch at Windows startup (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` via `--background`).
 
 ## Quick Start

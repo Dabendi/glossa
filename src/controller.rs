@@ -34,10 +34,11 @@ use eframe::egui;
 use lru::LruCache;
 
 use crate::config::{load_config, save_config};
-use crate::lang::resolve_language_pair;
+use crate::lang::{is_english_sentence_query, resolve_language_pair};
 use crate::models::{
-    AppConfig, AppEvent, DeepSeekResult, FreeServiceKind, LangCode, LanguagePair, RgbaImageData,
-    SimpleTranslateResult, ThemeMode, TranslationService, YoudaoDictResult,
+    AppConfig, AppEvent, DeepSeekResult, FreeServiceKind, LangCode, LanguagePair,
+    LiveSpeechRuntimeState, NaturalEnglishResult, RgbaImageData, SimpleTranslateResult,
+    SpeechEngineKind, ThemeMode, TranslationService, YoudaoDictResult,
 };
 use crate::platform::audio::AudioPlayer;
 use crate::platform::autostart::{is_autostart_enabled, set_autostart};
@@ -56,9 +57,13 @@ use crate::providers::deepseek::DeepSeekTranslator;
 use crate::providers::google::GoogleTranslator;
 use crate::providers::mymemory::MyMemoryTranslator;
 use crate::providers::youdao::YoudaoTranslator;
+use crate::speech::model_manager::{
+    delete_local_model, ensure_local_model_downloaded, inspect_local_model,
+};
+use crate::speech::{LiveSpeechParams, LiveSpeechSession};
 use crate::ui::hover_icon::NativeHoverPill;
-use crate::ui::i18n::tr;
-use crate::ui::popover::{render_popover, PopoverAction, PopoverState};
+use crate::ui::live_speech::{render_subtitle_bar, LiveSpeechAction, LiveSpeechUiState};
+use crate::ui::popover::{render_popover, LivePopoverConfig, PopoverAction, PopoverState};
 use crate::ui::screenshot_overlay::{
     render_screenshot_overlay, ScreenshotAction, ScreenshotOverlayState,
 };
@@ -66,7 +71,9 @@ use crate::ui::settings_dialog::{render_settings_dialog, SettingsAction, Setting
 use crate::ui::theme::{apply_egui_theme, configure_cjk_fonts};
 use crate::ui::tray::GlossaTray;
 
-type DsCacheKey = (String, LangCode, LangCode, String);
+type DsCacheKey = (String, LangCode, LangCode, String, bool);
+type NaturalCacheKey = (String, String);
+type ExplainCacheKey = (String, String);
 type YdCacheKey = (String, LangCode, LangCode);
 type FreeCacheKey = (FreeServiceKind, String, LangCode, LangCode);
 
@@ -74,6 +81,9 @@ const DEFAULT_POPOVER_HEIGHT: u32 = 420;
 const CLIPBOARD_IMAGE_SETTLE_MS: u64 = 120;
 const POPOVER_SIZE_STABLE_MS: u64 = 300;
 const SCREENSHOT_OVERLAY_TITLE: &str = "Glossa Screenshot";
+const SUBTITLE_BAR_TITLE: &str = "Glossa Subtitles";
+const SUBTITLE_BAR_DEFAULT_W: f32 = 760.0;
+const SUBTITLE_BAR_DEFAULT_H: f32 = 114.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PopoverAnchor {
@@ -104,7 +114,8 @@ pub struct GlossaApp {
     event_rx: Receiver<AppEvent>,
     wake_ctx: Arc<Mutex<Option<egui::Context>>>,
     main_hwnd: Arc<AtomicIsize>,
-    dwm_styled: bool,
+    dwm_chrome_state: Option<bool>,
+    root_window_hidden: bool,
     mouse_passthrough: bool,
     clip_watcher_stop: Arc<AtomicBool>,
     clip_watcher_thread: Option<JoinHandle<()>>,
@@ -112,11 +123,17 @@ pub struct GlossaApp {
     auto_screenshot_flag: Arc<AtomicBool>,
 
     ds_cache: Arc<Mutex<LruCache<DsCacheKey, DeepSeekResult>>>,
+    natural_cache: Arc<Mutex<LruCache<NaturalCacheKey, NaturalEnglishResult>>>,
+    explain_cache: Arc<Mutex<LruCache<ExplainCacheKey, String>>>,
     yd_cache: Arc<Mutex<LruCache<YdCacheKey, YoudaoDictResult>>>,
     free_cache: Arc<Mutex<LruCache<FreeCacheKey, SimpleTranslateResult>>>,
 
     request_id: u64,
     active_cancel: Option<Arc<AtomicBool>>,
+    natural_request_id: u64,
+    active_natural_cancel: Option<Arc<AtomicBool>>,
+    explain_request_id: u64,
+    active_explain_cancel: Option<Arc<AtomicBool>>,
     hover_enabled_flag: Arc<AtomicBool>,
     any_dismissible_visible: Arc<AtomicBool>,
 
@@ -124,6 +141,19 @@ pub struct GlossaApp {
     popover_shown_at: Option<Instant>,
     popover_size_synced: bool,
     popover_state: PopoverState,
+    live_state: LiveSpeechUiState,
+    live_session: Option<LiveSpeechSession>,
+    live_enabled_flag: Arc<AtomicBool>,
+    live_req_cancel: Arc<AtomicBool>,
+    live_download_cancel: Option<Arc<AtomicBool>>,
+    live_model_ready_cache: bool,
+    live_model_checked_engine: SpeechEngineKind,
+    last_interim_tr_at: Option<Instant>,
+    last_interim_tr_text: String,
+    subtitle_bar_initial_pos: Option<egui::Pos2>,
+    subtitle_bar_target_phys: Option<(i32, i32, i32, i32)>,
+    subtitle_bar_positioned: bool,
+    pending_auto_live_open: bool,
     settings_state: SettingsDialogState,
     settings_initial_pos: Option<egui::Pos2>,
     last_drag_start: Option<Instant>,
@@ -227,11 +257,11 @@ impl GlossaApp {
         let (event_tx, event_rx) = mpsc::channel::<AppEvent>();
         let wake_ctx = Arc::new(Mutex::new(Some(cc.egui_ctx.clone())));
         let initial_hwnd = find_current_thread_hwnd();
-        let dwm_styled = if initial_hwnd != 0 {
+        let dwm_chrome_state = if initial_hwnd != 0 {
             apply_win11_dwm_styling(initial_hwnd, open_initially);
-            true
+            Some(open_initially)
         } else {
-            false
+            None
         };
         let main_hwnd = Arc::new(AtomicIsize::new(initial_hwnd));
         let wake_fn: Arc<dyn Fn() + Send + Sync> = {
@@ -253,6 +283,7 @@ impl GlossaApp {
         let hover_theme_dark = Arc::new(AtomicBool::new(config.theme == ThemeMode::Dark));
         let any_dismissible_visible = Arc::new(AtomicBool::new(open_initially));
         let auto_screenshot_flag = Arc::new(AtomicBool::new(config.auto_translate_screenshot));
+        let live_enabled_flag = Arc::new(AtomicBool::new(config.enable_live_speech));
         let hover_pill = NativeHoverPill::start(event_tx.clone(), Arc::clone(&wake_fn));
         let hover_handle = hover_pill.handle();
         let initial_clip_seq = get_clipboard_sequence();
@@ -362,6 +393,20 @@ impl GlossaApp {
                     wake();
                 })
             },
+            on_live_speech_hotkey: {
+                let tx = event_tx.clone();
+                let wake = Arc::clone(&wake_fn);
+                let pill = hover_handle.clone();
+                let live_flag = Arc::clone(&live_enabled_flag);
+                Arc::new(move |_x, _y| {
+                    if !live_flag.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    pill.hide();
+                    let _ = tx.send(AppEvent::LiveSpeechHotkeyTriggered);
+                    wake();
+                })
+            },
             on_dismiss: {
                 let tx = event_tx.clone();
                 let wake = Arc::clone(&wake_fn);
@@ -385,10 +430,11 @@ impl GlossaApp {
             },
         };
 
-        let mut hooks = WindowsInputHookManager::with_hotkeys_and_gen(
+        let mut hooks = WindowsInputHookManager::with_all_hotkeys_and_gen(
             callbacks,
-            0x44, // VK_D
-            0x53, // VK_S
+            0x44,       // VK_D
+            0x53,       // VK_S
+            Some(0x4C), // VK_L (Ctrl+Alt+L, gated by enable_live_speech)
             interaction_gen,
         );
         hooks.set_hover_enabled(config.enable_hover_icon);
@@ -399,6 +445,7 @@ impl GlossaApp {
         let tray = GlossaTray::start(&config, event_tx.clone(), Arc::clone(&wake_fn));
 
         let mut popover_state = PopoverState::default();
+        popover_state.pinned = config.pin_by_default;
         let mut pending_popover_pos = None;
         let last_saved_width = config.popover_width.clamp(360, 1000);
         let last_saved_height = if config.popover_height == 0 {
@@ -414,6 +461,11 @@ impl GlossaApp {
 
         let initial_theme = config.theme;
         let initial_font = config.font_size;
+        let initial_live_engine = config.live_speech_engine;
+        let initial_model_ready = initial_live_engine.is_local()
+            && inspect_local_model(initial_live_engine).is_some_and(|m| m.is_ready);
+        let pending_auto_live_open =
+            open_initially && !startup_probe_mode && config.enable_live_speech && config.live_speech_auto_listen;
 
         let mouse_passthrough = !open_initially;
         if mouse_passthrough {
@@ -447,17 +499,24 @@ impl GlossaApp {
             event_rx,
             wake_ctx,
             main_hwnd,
-            dwm_styled,
+            dwm_chrome_state,
+            root_window_hidden: !open_initially,
             mouse_passthrough,
             clip_watcher_stop,
             clip_watcher_thread,
             clip_settled_seq,
             auto_screenshot_flag,
             ds_cache: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(128).unwrap()))),
+            natural_cache: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(128).unwrap()))),
+            explain_cache: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(128).unwrap()))),
             yd_cache: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(128).unwrap()))),
             free_cache: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(256).unwrap()))),
             request_id: 0,
             active_cancel: None,
+            natural_request_id: 0,
+            active_natural_cancel: None,
+            explain_request_id: 0,
+            active_explain_cancel: None,
             hover_enabled_flag,
             any_dismissible_visible,
             popover_visible: open_initially,
@@ -468,6 +527,19 @@ impl GlossaApp {
             },
             popover_size_synced: false,
             popover_state,
+            live_state: LiveSpeechUiState::default(),
+            live_session: None,
+            live_enabled_flag,
+            live_req_cancel: Arc::new(AtomicBool::new(false)),
+            live_download_cancel: None,
+            live_model_ready_cache: initial_model_ready,
+            live_model_checked_engine: initial_live_engine,
+            last_interim_tr_at: None,
+            last_interim_tr_text: String::new(),
+            subtitle_bar_initial_pos: None,
+            subtitle_bar_target_phys: None,
+            subtitle_bar_positioned: false,
+            pending_auto_live_open,
             settings_state: SettingsDialogState::new(),
             settings_initial_pos: None,
             last_drag_start: None,
@@ -499,10 +571,60 @@ impl GlossaApp {
         }
     }
 
+    fn set_dwm_chrome(&mut self, show_chrome: bool) {
+        if self.dwm_chrome_state != Some(show_chrome) {
+            let hwnd = self.main_hwnd.load(Ordering::Acquire);
+            if hwnd != 0 {
+                apply_win11_dwm_styling(hwnd, show_chrome);
+                self.dwm_chrome_state = Some(show_chrome);
+            }
+        }
+    }
+
+    fn set_root_hidden(&mut self, ctx: &egui::Context, hidden: bool) {
+        if hidden {
+            if !self.root_window_hidden {
+                self.root_window_hidden = true;
+                let raw_hwnd = self.main_hwnd.load(Ordering::Acquire);
+                hide_win32_window(raw_hwnd);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
+        } else if self.root_window_hidden {
+            self.root_window_hidden = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        }
+    }
+
+    fn cancel_active_natural_request(&mut self) -> u64 {
+        if let Some(cancel) = self.active_natural_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.natural_request_id += 1;
+        self.active_natural_cancel = Some(Arc::new(AtomicBool::new(false)));
+        self.natural_request_id
+    }
+
+    fn cancel_active_explain_request(&mut self) -> u64 {
+        if let Some(cancel) = self.active_explain_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.explain_request_id += 1;
+        self.active_explain_cancel = Some(Arc::new(AtomicBool::new(false)));
+        self.explain_request_id
+    }
+
     fn cancel_active_request(&mut self) -> u64 {
         if let Some(cancel) = self.active_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
+        if let Some(cancel) = self.active_natural_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(cancel) = self.active_explain_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.natural_request_id += 1;
+        self.explain_request_id += 1;
         self.request_id += 1;
         self.active_cancel = Some(Arc::new(AtomicBool::new(false)));
         self.request_id
@@ -513,8 +635,8 @@ impl GlossaApp {
         self.any_dismissible_visible.store(true, Ordering::Relaxed);
         self.popover_shown_at = Some(Instant::now());
         self.set_mouse_passthrough(ctx, false);
+        self.set_dwm_chrome(true);
         let raw_hwnd = self.main_hwnd.load(Ordering::Acquire);
-        apply_win11_dwm_styling(raw_hwnd, true);
         match anchor {
             PopoverAnchor::AtFloatIcon(px, py) | PopoverAnchor::NearPoint(px, py) => {
                 let work_area = monitor_work_area_for_point(px, py);
@@ -559,6 +681,7 @@ impl GlossaApp {
                 focus_win32_window(raw_hwnd);
             }
         }
+        self.root_window_hidden = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         ctx.request_repaint();
@@ -567,13 +690,585 @@ impl GlossaApp {
     fn hide_popover(&mut self, ctx: &egui::Context) {
         self.popover_visible = false;
         self.popover_shown_at = None;
+        self.popover_state.pinned = self.config.pin_by_default;
         self.any_dismissible_visible.store(false, Ordering::Relaxed);
         self.set_mouse_passthrough(ctx, true);
-        let raw_hwnd = self.main_hwnd.load(Ordering::Acquire);
-        apply_win11_dwm_styling(raw_hwnd, false);
-        if !self.settings_state.open && !self.screenshot_state.active {
-            hide_win32_window(raw_hwnd);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        self.set_dwm_chrome(false);
+        // If Subtitle Bar is NOT open, stop Live Speech and immediately free ASR model RAM!
+        if !self.live_state.subtitle_bar_open {
+            self.live_state.panel_active = false;
+            self.stop_live_speech_session();
+        }
+        if !self.settings_state.open
+            && !self.screenshot_state.active
+            && !self.live_state.subtitle_bar_open
+        {
+            self.set_root_hidden(ctx, true);
+        }
+    }
+
+    fn refresh_live_model_status(&mut self) {
+        let eng = self.config.live_speech_engine;
+        self.live_model_checked_engine = eng;
+        self.live_model_ready_cache =
+            eng.is_local() && inspect_local_model(eng).is_some_and(|i| i.is_ready);
+    }
+
+    fn start_live_speech_session(&mut self) {
+        if !self.config.enable_live_speech {
+            return;
+        }
+        self.stop_live_speech_session();
+        self.refresh_live_model_status();
+
+        let params = LiveSpeechParams::from_config(&self.config);
+        let wake_fn: Arc<dyn Fn() + Send + Sync> = {
+            let wake_ctx = Arc::clone(&self.wake_ctx);
+            Arc::new(move || {
+                if let Ok(guard) = wake_ctx.lock() {
+                    if let Some(ctx) = guard.as_ref() {
+                        ctx.request_repaint();
+                    }
+                }
+            })
+        };
+
+        self.live_state.set_status(
+            LiveSpeechRuntimeState::LoadingModel,
+            format!("Starting {}…", params.engine.short_label()),
+        );
+
+        // Prewarm the live translator in the background so the very first sentence translates fast.
+        let svc = self.config.live_speech_translator;
+        let ds_w = self.deepseek.clone();
+        let yd_w = self.youdao.clone();
+        let gg_w = self.google.clone();
+        let bg_w = self.bing.clone();
+        let mm_w = self.mymemory.clone();
+        self.runtime.spawn(async move {
+            match svc {
+                TranslationService::DeepSeek => ds_w.prewarm().await,
+                TranslationService::Youdao => yd_w.prewarm().await,
+                TranslationService::Google => gg_w.prewarm().await,
+                TranslationService::Bing => bg_w.prewarm().await,
+                TranslationService::MyMemory => mm_w.prewarm().await,
+            }
+        });
+
+        let session = LiveSpeechSession::start(
+            params,
+            Arc::clone(&self.runtime),
+            self.event_tx.clone(),
+            wake_fn,
+        );
+        self.live_session = Some(session);
+    }
+
+    fn stop_live_speech_session(&mut self) {
+        if let Some(mut session) = self.live_session.take() {
+            session.stop();
+            // Session + MoonshineAsr weights are now dropped and RAM reclaimed.
+        }
+        self.live_state.interim_segment_id = None;
+        self.live_state.interim_english.clear();
+        self.live_state.interim_translation.clear();
+        self.last_interim_tr_text.clear();
+        self.live_state
+            .set_status(LiveSpeechRuntimeState::Stopped, "");
+    }
+
+    fn open_live_speech_experience(&mut self, ctx: &egui::Context, start_listening: bool) {
+        if !self.config.enable_live_speech {
+            return;
+        }
+        if self.config.live_speech_subtitle_bar {
+            self.open_subtitle_bar(ctx, start_listening);
+        } else {
+            self.live_state.subtitle_bar_open = false;
+            self.subtitle_bar_target_phys = None;
+            self.subtitle_bar_positioned = false;
+            self.live_state.panel_active = true;
+            self.popover_state.pinned = true;
+            if !self.popover_visible {
+                let (cx, cy) = get_cursor_pos();
+                self.show_popover_at(ctx, PopoverAnchor::NearPoint(cx, cy));
+            } else {
+                focus_win32_window(self.main_hwnd.load(Ordering::Acquire));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            if start_listening && !self.live_state.is_active_session() {
+                self.start_live_speech_session();
+            }
+        }
+    }
+
+    fn open_subtitle_bar(&mut self, ctx: &egui::Context, start_listening: bool) {
+        if !self.config.enable_live_speech {
+            return;
+        }
+        if !self.live_state.subtitle_bar_open {
+            let (logical_pos, phys_rect) = self.compute_subtitle_bar_geometry(ctx);
+            self.subtitle_bar_initial_pos = Some(logical_pos);
+            self.subtitle_bar_target_phys = Some(phys_rect);
+            self.subtitle_bar_positioned = false;
+        }
+        self.live_state.subtitle_bar_open = true;
+        self.live_state.panel_active = false;
+        // Make the main popover transparent & click-through (keep root viewport active
+        // so DWM keeps driving the immediate Subtitle Bar viewport).
+        if self.popover_visible {
+            self.popover_visible = false;
+            self.popover_shown_at = None;
+            self.any_dismissible_visible.store(false, Ordering::Relaxed);
+            self.set_mouse_passthrough(ctx, true);
+            self.set_dwm_chrome(false);
+        }
+        self.set_root_hidden(ctx, false);
+        if start_listening && !self.live_state.is_active_session() {
+            self.start_live_speech_session();
+        }
+        ctx.request_repaint();
+    }
+
+    fn compute_subtitle_bar_geometry(
+        &self,
+        ctx: &egui::Context,
+    ) -> (egui::Pos2, (i32, i32, i32, i32)) {
+        let (cx, cy) = get_cursor_pos();
+        let work = monitor_work_area_for_point(cx, cy);
+        let scale = monitor_scale_factor_for_point(cx, cy)
+            .unwrap_or_else(|| ctx.pixels_per_point().max(0.5));
+        let max_w = (work.2 - work.0 - 24).max(420);
+        let bar_w_phys = ((SUBTITLE_BAR_DEFAULT_W * scale).round() as i32).min(max_w);
+        let bar_h_phys = (SUBTITLE_BAR_DEFAULT_H * scale).round() as i32;
+        let x_phys = ((work.0 + work.2 - bar_w_phys) / 2)
+            .clamp(work.0 + 12, (work.2 - bar_w_phys - 12).max(work.0 + 12));
+        let y_phys = (work.3 - bar_h_phys - (28.0 * scale).round() as i32).max(work.1 + 12);
+        (
+            egui::pos2(x_phys as f32 / scale, y_phys as f32 / scale),
+            (x_phys, y_phys, bar_w_phys, bar_h_phys),
+        )
+    }
+
+    fn start_background_model_download(&mut self, engine: SpeechEngineKind) {
+        if !engine.is_local() {
+            return;
+        }
+        if let Some(prev) = self.live_download_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.live_download_cancel = Some(Arc::clone(&cancel));
+        self.settings_state.model_status_note = None;
+        self.settings_state.model_download_progress = Some((engine, 0, 1));
+
+        let tx = self.event_tx.clone();
+        let wake_ctx = Arc::clone(&self.wake_ctx);
+        let runtime = Arc::clone(&self.runtime);
+        runtime.spawn(async move {
+            let tx_p = tx.clone();
+            let wake_p = Arc::clone(&wake_ctx);
+            let res = ensure_local_model_downloaded(engine, Some(cancel), move |dl, tot| {
+                let _ = tx_p.send(AppEvent::LiveSpeechDownloadProgress {
+                    engine,
+                    downloaded_bytes: dl,
+                    total_bytes: tot,
+                });
+                if let Ok(g) = wake_p.lock() {
+                    if let Some(c) = g.as_ref() {
+                        c.request_repaint();
+                    }
+                }
+            })
+            .await;
+
+            match res {
+                Ok(_) => {
+                    let _ = tx.send(AppEvent::LiveSpeechModelReady { engine });
+                }
+                Err(err) => {
+                    let _ = tx.send(AppEvent::LiveSpeechModelDownloadFailed { engine, error: err });
+                }
+            }
+            if let Ok(g) = wake_ctx.lock() {
+                if let Some(c) = g.as_ref() {
+                    c.request_repaint();
+                }
+            }
+        });
+    }
+
+    fn dispatch_live_interim_translation(&mut self, segment_id: u64, english: &str) {
+        let svc = self.config.live_speech_translator;
+        // When DeepSeek is selected, show live English preview while speaking and stream
+        // DeepSeek's English-only translation immediately on each finalized clause (no secret
+        // calls to Google/Youdao and no wasted tokens on partial fragments).
+        if svc == TranslationService::DeepSeek {
+            return;
+        }
+        let cleaned = english.trim();
+        if cleaned.split_whitespace().count() < 2 {
+            return;
+        }
+        if cleaned == self.last_interim_tr_text {
+            return;
+        }
+        if self
+            .last_interim_tr_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(450))
+        {
+            return;
+        }
+        self.last_interim_tr_at = Some(Instant::now());
+        self.last_interim_tr_text = cleaned.to_string();
+
+        let pair = LanguagePair::new(LangCode::En, LangCode::Zh);
+        let q = cleaned.to_string();
+        let google = self.google.clone();
+        let bing = self.bing.clone();
+        let youdao = self.youdao.clone();
+        let mymemory = self.mymemory.clone();
+        let tx = self.event_tx.clone();
+        let wake_ctx = Arc::clone(&self.wake_ctx);
+
+        self.runtime.spawn(async move {
+            let translated = match svc {
+                TranslationService::Bing => {
+                    let r = bing.translate(&q, pair, None).await;
+                    if r.error.is_none() { r.translation } else { String::new() }
+                }
+                TranslationService::Youdao => {
+                    let r = youdao.lookup(&q, pair, None).await;
+                    if r.error.is_none() { r.primary_copy_text() } else { String::new() }
+                }
+                TranslationService::MyMemory => {
+                    let r = mymemory.translate(&q, pair, None).await;
+                    if r.error.is_none() { r.translation } else { String::new() }
+                }
+                TranslationService::Google => {
+                    let r = google.translate(&q, pair, None).await;
+                    if r.error.is_none() { r.translation } else { String::new() }
+                }
+                TranslationService::DeepSeek => String::new(),
+            };
+            if !translated.is_empty() {
+                let _ = tx.send(AppEvent::LiveSpeechInterimTranslationDone {
+                    segment_id,
+                    english: q,
+                    translation: translated,
+                });
+                if let Ok(g) = wake_ctx.lock() {
+                    if let Some(c) = g.as_ref() {
+                        c.request_repaint();
+                    }
+                }
+            }
+        });
+    }
+
+    fn dispatch_live_final_translation(&mut self, segment_id: u64, english: &str) {
+        let cleaned = english.trim().to_string();
+        if cleaned.is_empty() {
+            return;
+        }
+        let pair = LanguagePair::new(LangCode::En, LangCode::Zh);
+        let svc = self.config.live_speech_translator;
+        let tx = self.event_tx.clone();
+        let wake_ctx = Arc::clone(&self.wake_ctx);
+
+        match svc {
+            TranslationService::DeepSeek => {
+                let key: DsCacheKey = (
+                    cleaned.clone(),
+                    pair.source,
+                    pair.target,
+                    self.config.deepseek_model.clone(),
+                    true,
+                );
+                if let Some(cached) = self.ds_cache.lock().ok().and_then(|mut c| c.get(&key).cloned())
+                {
+                    self.live_state.finish_translation(
+                        segment_id,
+                        cached.translation,
+                        "DeepSeek".to_owned(),
+                        cached.error,
+                        0,
+                    );
+                    return;
+                }
+                let client = self.deepseek.clone();
+                let cache = Arc::clone(&self.ds_cache);
+                let cancel = Arc::clone(&self.live_req_cancel);
+                self.runtime.spawn(async move {
+                    let tx_c = tx.clone();
+                    let wake_c = Arc::clone(&wake_ctx);
+                    let cancel_c = Arc::clone(&cancel);
+                    let on_chunk = move |delta: &str| {
+                        if !cancel_c.load(Ordering::Relaxed) {
+                            let _ = tx_c.send(AppEvent::LiveSpeechTranslationChunk {
+                                segment_id,
+                                chunk: delta.to_string(),
+                            });
+                            if let Ok(g) = wake_c.lock() {
+                                if let Some(c) = g.as_ref() {
+                                    c.request_repaint();
+                                }
+                            }
+                        }
+                    };
+                    let res = client
+                        .translate_live_english_stream(
+                            &cleaned,
+                            Some(on_chunk),
+                            Some(Arc::clone(&cancel)),
+                        )
+                        .await;
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if res.ignored {
+                        let _ = tx.send(AppEvent::LiveSpeechSegmentIgnored { segment_id });
+                        if let Ok(g) = wake_ctx.lock() {
+                            if let Some(c) = g.as_ref() {
+                                c.request_repaint();
+                            }
+                        }
+                        return;
+                    }
+                    if res.error.is_none() && !res.translation.is_empty() {
+                        if let Ok(mut guard) = cache.lock() {
+                            guard.put(
+                                key,
+                                DeepSeekResult {
+                                    query: res.query.clone(),
+                                    translation: res.translation.clone(),
+                                    model: res.model.clone(),
+                                    error: None,
+                                    elapsed_ms: res.elapsed_ms,
+                                    is_streaming: false,
+                                },
+                            );
+                        }
+                    }
+                    let _ = tx.send(AppEvent::LiveSpeechTranslationDone {
+                        segment_id,
+                        translation: res.translation,
+                        engine_label: "DeepSeek".to_owned(),
+                        error: res.error,
+                        elapsed_ms: res.elapsed_ms,
+                    });
+                    if let Ok(g) = wake_ctx.lock() {
+                        if let Some(c) = g.as_ref() {
+                            c.request_repaint();
+                        }
+                    }
+                });
+            }
+            TranslationService::Youdao => {
+                let key: YdCacheKey = (cleaned.clone(), pair.source, pair.target);
+                if let Some(cached) = self.yd_cache.lock().ok().and_then(|mut c| c.get(&key).cloned())
+                {
+                    self.live_state.finish_translation(
+                        segment_id,
+                        cached.primary_copy_text(),
+                        "Youdao".to_owned(),
+                        cached.error,
+                        0,
+                    );
+                    return;
+                }
+                let client = self.youdao.clone();
+                let cache = Arc::clone(&self.yd_cache);
+                self.runtime.spawn(async move {
+                    let res = client.lookup(&cleaned, pair, None).await;
+                    if res.error.is_none()
+                        && (res.has_dictionary_content() || !res.sentence_translation.is_empty())
+                    {
+                        if let Ok(mut guard) = cache.lock() {
+                            guard.put(key, res.clone());
+                        }
+                    }
+                    let text = res.primary_copy_text();
+                    let _ = tx.send(AppEvent::LiveSpeechTranslationDone {
+                        segment_id,
+                        translation: text,
+                        engine_label: "Youdao".to_owned(),
+                        error: res.error,
+                        elapsed_ms: res.elapsed_ms,
+                    });
+                    if let Ok(g) = wake_ctx.lock() {
+                        if let Some(c) = g.as_ref() {
+                            c.request_repaint();
+                        }
+                    }
+                });
+            }
+            TranslationService::Google
+            | TranslationService::Bing
+            | TranslationService::MyMemory => {
+                let kind = match svc {
+                    TranslationService::Google => FreeServiceKind::Google,
+                    TranslationService::Bing => FreeServiceKind::Bing,
+                    _ => FreeServiceKind::MyMemory,
+                };
+                let key: FreeCacheKey = (kind, cleaned.clone(), pair.source, pair.target);
+                if let Some(cached) = self
+                    .free_cache
+                    .lock()
+                    .ok()
+                    .and_then(|mut c| c.get(&key).cloned())
+                {
+                    self.live_state.finish_translation(
+                        segment_id,
+                        cached.translation,
+                        kind.short_label().to_owned(),
+                        cached.error,
+                        0,
+                    );
+                    return;
+                }
+                let google = self.google.clone();
+                let bing = self.bing.clone();
+                let mymemory = self.mymemory.clone();
+                let cache = Arc::clone(&self.free_cache);
+                self.runtime.spawn(async move {
+                    let res = match kind {
+                        FreeServiceKind::Google => google.translate(&cleaned, pair, None).await,
+                        FreeServiceKind::Bing => bing.translate(&cleaned, pair, None).await,
+                        FreeServiceKind::MyMemory => mymemory.translate(&cleaned, pair, None).await,
+                    };
+                    if res.error.is_none() && !res.translation.is_empty() {
+                        if let Ok(mut guard) = cache.lock() {
+                            guard.put(key, res.clone());
+                        }
+                    }
+                    let _ = tx.send(AppEvent::LiveSpeechTranslationDone {
+                        segment_id,
+                        translation: res.translation,
+                        engine_label: kind.short_label().to_owned(),
+                        error: res.error,
+                        elapsed_ms: res.elapsed_ms,
+                    });
+                    if let Ok(g) = wake_ctx.lock() {
+                        if let Some(c) = g.as_ref() {
+                            c.request_repaint();
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    fn handle_live_speech_action(&mut self, ctx: &egui::Context, action: LiveSpeechAction) {
+        match action {
+            LiveSpeechAction::StartListening => {
+                self.popover_state.pinned = true;
+                self.start_live_speech_session();
+            }
+            LiveSpeechAction::StopListening => {
+                self.stop_live_speech_session();
+            }
+            LiveSpeechAction::ToggleSource => {
+                self.config.live_speech_source = self.config.live_speech_source.toggled();
+                if self.settings_state.open {
+                    self.settings_state.draft.live_speech_source = self.config.live_speech_source;
+                }
+                let _ = save_config(&self.config, None, None);
+                if self.live_state.is_active_session() {
+                    self.start_live_speech_session();
+                }
+            }
+            LiveSpeechAction::CycleTranslator => {
+                let next = match self.config.live_speech_translator {
+                    TranslationService::DeepSeek => TranslationService::Youdao,
+                    TranslationService::Youdao => TranslationService::Google,
+                    TranslationService::Google => TranslationService::Bing,
+                    TranslationService::Bing => TranslationService::MyMemory,
+                    TranslationService::MyMemory => TranslationService::DeepSeek,
+                };
+                self.config.live_speech_translator = next;
+                if self.settings_state.open {
+                    self.settings_state.draft.live_speech_translator = next;
+                }
+                let _ = save_config(&self.config, None, None);
+            }
+            LiveSpeechAction::OpenSubtitleBar => {
+                self.open_subtitle_bar(ctx, false);
+            }
+            LiveSpeechAction::ExpandToPopover => {
+                self.live_state.subtitle_bar_open = false;
+                self.subtitle_bar_target_phys = None;
+                self.subtitle_bar_positioned = false;
+                self.live_state.panel_active = true;
+                self.popover_state.pinned = true;
+                let (cx, cy) = get_cursor_pos();
+                self.show_popover_at(ctx, PopoverAnchor::NearPoint(cx, cy));
+            }
+            LiveSpeechAction::CloseSubtitleBar => {
+                self.live_state.subtitle_bar_open = false;
+                self.subtitle_bar_target_phys = None;
+                self.subtitle_bar_positioned = false;
+                self.live_state.panel_active = false;
+                self.stop_live_speech_session();
+            }
+            LiveSpeechAction::ClearTranscript => {
+                self.live_req_cancel.store(true, Ordering::Relaxed);
+                self.live_req_cancel = Arc::new(AtomicBool::new(false));
+                self.live_state.clear_transcript();
+                self.last_interim_tr_text.clear();
+            }
+            LiveSpeechAction::CopyText(text) => {
+                let _ = set_clipboard_text(&text, 5, 15, false);
+            }
+            LiveSpeechAction::LookupInGlossa(en_text) => {
+                self.live_state.panel_active = false;
+                self.popover_state.pinned = self.config.pin_by_default;
+                self.translate_text(
+                    ctx,
+                    &en_text,
+                    LangCode::En,
+                    LangCode::Zh,
+                    PopoverAnchor::InPlace,
+                    false,
+                    true,
+                );
+            }
+            LiveSpeechAction::ExplainSegment {
+                segment_id,
+                english,
+                translation,
+            } => {
+                self.dispatch_live_explain(segment_id, &english, &translation);
+            }
+            LiveSpeechAction::ExplainLatestFromSubtitleBar {
+                segment_id,
+                english,
+                translation,
+            } => {
+                self.live_state.subtitle_bar_open = false;
+                self.subtitle_bar_target_phys = None;
+                self.subtitle_bar_positioned = false;
+                self.live_state.panel_active = true;
+                self.popover_state.pinned = true;
+                let (cx, cy) = get_cursor_pos();
+                self.show_popover_at(ctx, PopoverAnchor::NearPoint(cx, cy));
+                self.dispatch_live_explain(segment_id, &english, &translation);
+            }
+            LiveSpeechAction::OpenSettings => {
+                self.open_settings_panel(ctx);
+            }
+            LiveSpeechAction::StartDragSubtitleBar => {
+                let can_start = self
+                    .last_drag_start
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(120));
+                if can_start {
+                    self.last_drag_start = Some(Instant::now());
+                    let sub_hwnd = find_current_thread_hwnd_by_title(SUBTITLE_BAR_TITLE);
+                    if cfg!(windows) && sub_hwnd != 0 {
+                        start_win32_window_drag(sub_hwnd);
+                    }
+                }
+            }
         }
     }
 
@@ -597,6 +1292,7 @@ impl GlossaApp {
         let cancel = self.active_cancel.clone().unwrap();
 
         let should_reposition = reposition && !(self.popover_visible && self.popover_state.pinned);
+        self.live_state.panel_active = false;
         self.popover_state.set_query(&cleaned, pair, reset_lang_mode);
 
         if should_reposition || !self.popover_visible {
@@ -628,6 +1324,241 @@ impl GlossaApp {
         }
     }
 
+    fn dispatch_live_explain(&mut self, segment_id: u64, english: &str, translation_hint: &str) {
+        let cleaned = english.trim().to_string();
+        if cleaned.is_empty() {
+            return;
+        }
+        // Prevent duplicate concurrent DeepSeek streams for the same segment (e.g. double-click).
+        if self.live_state.is_explain_loading(segment_id) {
+            self.live_state.expand_explain(segment_id);
+            return;
+        }
+        // If this entry already has a completed explanation in memory, just reveal it without re-calling API.
+        if self.live_state.has_completed_explain(segment_id) {
+            self.live_state.expand_explain(segment_id);
+            return;
+        }
+        let key: ExplainCacheKey = (cleaned.clone(), self.config.deepseek_model.clone());
+        if let Some(cached) = self
+            .explain_cache
+            .lock()
+            .ok()
+            .and_then(|mut c| c.get(&key).cloned())
+        {
+            self.live_state.expand_explain(segment_id);
+            self.live_state
+                .finish_explain(segment_id, cached, None, 0);
+            return;
+        }
+
+        self.live_state.start_explain(segment_id);
+        let client = self.deepseek.clone();
+        let tx = self.event_tx.clone();
+        let cache = Arc::clone(&self.explain_cache);
+        let wake_ctx = Arc::clone(&self.wake_ctx);
+        let cancel = Arc::clone(&self.live_req_cancel);
+        let hint = {
+            let h = translation_hint.trim();
+            if h.is_empty() {
+                None
+            } else {
+                Some(h.to_string())
+            }
+        };
+
+        self.runtime.spawn(async move {
+            let tx_c = tx.clone();
+            let wake_c = Arc::clone(&wake_ctx);
+            let cancel_c = Arc::clone(&cancel);
+            let on_chunk = move |delta: &str| {
+                if !cancel_c.load(Ordering::Relaxed) {
+                    let _ = tx_c.send(AppEvent::LiveSpeechExplainChunk {
+                        segment_id,
+                        chunk: delta.to_string(),
+                    });
+                    if let Ok(g) = wake_c.lock() {
+                        if let Some(c) = g.as_ref() {
+                            c.request_repaint();
+                        }
+                    }
+                }
+            };
+            let res = client
+                .explain_sentence_stream(
+                    &cleaned,
+                    hint.as_deref(),
+                    Some(on_chunk),
+                    Some(Arc::clone(&cancel)),
+                )
+                .await;
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            if res.error.is_none() && !res.explanation.is_empty() {
+                if let Ok(mut guard) = cache.lock() {
+                    guard.put(key, res.explanation.clone());
+                }
+            }
+            let _ = tx.send(AppEvent::LiveSpeechExplainDone {
+                segment_id,
+                explanation: res.explanation,
+                error: res.error,
+                elapsed_ms: res.elapsed_ms,
+            });
+            if let Ok(g) = wake_ctx.lock() {
+                if let Some(c) = g.as_ref() {
+                    c.request_repaint();
+                }
+            }
+        });
+    }
+
+    fn dispatch_explain_sentence(&mut self) {
+        let Some((target_text, hint, should_cache)) =
+            resolve_popover_explain_input(&self.popover_state)
+        else {
+            return;
+        };
+        let query_id = self.popover_state.translated_query.trim().to_string();
+        let key: ExplainCacheKey = (target_text.clone(), self.config.deepseek_model.clone());
+        if should_cache {
+            if let Some(cached) = self
+                .explain_cache
+                .lock()
+                .ok()
+                .and_then(|mut c| c.get(&key).cloned())
+            {
+                self.popover_state.explain_query = query_id;
+                self.popover_state.set_explain_result(cached, None, 0);
+                return;
+            }
+        }
+
+        let req_id = self.cancel_active_explain_request();
+        let cancel = self.active_explain_cancel.clone().unwrap();
+        self.popover_state.set_explain_loading(query_id);
+
+        let client = self.deepseek.clone();
+        let tx = self.event_tx.clone();
+        let cache = Arc::clone(&self.explain_cache);
+        let wake_ctx = Arc::clone(&self.wake_ctx);
+
+        self.runtime.spawn(async move {
+            let tx_c = tx.clone();
+            let wake_c = Arc::clone(&wake_ctx);
+            let cancel_c = Arc::clone(&cancel);
+            let on_chunk = move |delta: &str| {
+                if !cancel_c.load(Ordering::Relaxed) {
+                    let _ = tx_c.send(AppEvent::ExplainSentenceChunk {
+                        request_id: req_id,
+                        chunk: delta.to_string(),
+                    });
+                    if let Ok(g) = wake_c.lock() {
+                        if let Some(c) = g.as_ref() {
+                            c.request_repaint();
+                        }
+                    }
+                }
+            };
+            let res = client
+                .explain_sentence_stream(
+                    &target_text,
+                    hint.as_deref(),
+                    Some(on_chunk),
+                    Some(Arc::clone(&cancel)),
+                )
+                .await;
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            if should_cache && res.error.is_none() && !res.explanation.is_empty() {
+                if let Ok(mut guard) = cache.lock() {
+                    guard.put(key, res.explanation.clone());
+                }
+            }
+            let _ = tx.send(AppEvent::ExplainSentenceDone {
+                request_id: req_id,
+                explanation: res.explanation,
+                error: res.error,
+                elapsed_ms: res.elapsed_ms,
+            });
+            if let Ok(g) = wake_ctx.lock() {
+                if let Some(c) = g.as_ref() {
+                    c.request_repaint();
+                }
+            }
+        });
+    }
+
+    fn dispatch_natural_english(&mut self) {
+        let cleaned = self.popover_state.translated_query.trim().to_string();
+        if !is_english_sentence_query(&cleaned, self.popover_state.active_pair) {
+            return;
+        }
+
+        let key: NaturalCacheKey = (cleaned.clone(), self.config.deepseek_model.clone());
+        let cached = self
+            .natural_cache
+            .lock()
+            .ok()
+            .and_then(|mut c| c.get(&key).cloned());
+        if let Some(res) = cached {
+            self.popover_state.set_natural_result(res);
+            return;
+        }
+
+        let req_id = self.cancel_active_natural_request();
+        let cancel = self.active_natural_cancel.clone().unwrap();
+        self.popover_state.set_natural_loading();
+
+        let client = self.deepseek.clone();
+        let tx = self.event_tx.clone();
+        let cache = Arc::clone(&self.natural_cache);
+        let wake_ctx = Arc::clone(&self.wake_ctx);
+
+        self.runtime.spawn(async move {
+            let tx_chunk = tx.clone();
+            let wake_chunk = Arc::clone(&wake_ctx);
+            let cancel_chunk = Arc::clone(&cancel);
+            let on_chunk = move |delta: &str| {
+                if !cancel_chunk.load(Ordering::Relaxed) {
+                    let _ = tx_chunk.send(AppEvent::NaturalEnglishChunk {
+                        request_id: req_id,
+                        chunk: delta.to_string(),
+                    });
+                    if let Ok(g) = wake_chunk.lock() {
+                        if let Some(c) = g.as_ref() {
+                            c.request_repaint();
+                        }
+                    }
+                }
+            };
+            let result = client
+                .natural_english_stream(&cleaned, Some(on_chunk), Some(Arc::clone(&cancel)))
+                .await;
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            if result.error.is_none()
+                && (!result.variants.is_empty() || !result.raw_text.is_empty())
+            {
+                if let Ok(mut guard) = cache.lock() {
+                    guard.put(key, result.clone());
+                }
+            }
+            let _ = tx.send(AppEvent::NaturalEnglishDone {
+                request_id: req_id,
+                result,
+            });
+            if let Ok(g) = wake_ctx.lock() {
+                if let Some(c) = g.as_ref() {
+                    c.request_repaint();
+                }
+            }
+        });
+    }
+
     fn dispatch_deepseek(
         &mut self,
         cleaned: &str,
@@ -640,6 +1571,7 @@ impl GlossaApp {
             pair.source,
             pair.target,
             self.config.deepseek_model.clone(),
+            false,
         );
         let cached = self.ds_cache.lock().ok().and_then(|mut c| c.get(&key).cloned());
         if let Some(res) = cached {
@@ -919,7 +1851,7 @@ impl GlossaApp {
             self.hide_popover(ctx);
         }
         self.set_mouse_passthrough(ctx, true);
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        self.set_root_hidden(ctx, true);
         self.pending_screenshot_at = Some(Instant::now() + Duration::from_millis(60));
         ctx.request_repaint_after(Duration::from_millis(65));
     }
@@ -1038,6 +1970,12 @@ impl GlossaApp {
 
         if ds_changed {
             self.cancel_active_request();
+            self.live_req_cancel.store(true, Ordering::Relaxed);
+            self.live_req_cancel = Arc::new(AtomicBool::new(false));
+            self.live_state.cancel_in_flight_requests();
+            self.popover_state.deepseek_loading = false;
+            self.popover_state.cancel_natural_loading();
+            self.popover_state.cancel_explain_loading();
             self.deepseek = DeepSeekTranslator::new(
                 new_cfg.deepseek_api_key.clone(),
                 new_cfg.deepseek_base_url.clone(),
@@ -1047,9 +1985,18 @@ impl GlossaApp {
             if let Ok(mut c) = self.ds_cache.lock() {
                 c.clear();
             }
+            if let Ok(mut c) = self.natural_cache.lock() {
+                c.clear();
+            }
+            if let Ok(mut c) = self.explain_cache.lock() {
+                c.clear();
+            }
         }
         if yd_changed {
             self.cancel_active_request();
+            self.popover_state.youdao_loading = false;
+            self.popover_state.cancel_natural_loading();
+            self.popover_state.cancel_explain_loading();
             self.youdao = YoudaoTranslator::new(
                 new_cfg.youdao_app_key.clone(),
                 new_cfg.youdao_app_secret.clone(),
@@ -1068,6 +2015,8 @@ impl GlossaApp {
             .store(new_cfg.theme == ThemeMode::Dark, Ordering::Relaxed);
         self.auto_screenshot_flag
             .store(new_cfg.auto_translate_screenshot, Ordering::Relaxed);
+        self.live_enabled_flag
+            .store(new_cfg.enable_live_speech, Ordering::Relaxed);
         self.hooks.set_hover_enabled(new_cfg.enable_hover_icon);
         if !new_cfg.enable_hover_icon {
             self.hover_pill.hide();
@@ -1077,8 +2026,34 @@ impl GlossaApp {
             .store(self.last_clip_seq, Ordering::Release);
         self.pending_clip_image = None;
 
+        let was_live_enabled = self.config.enable_live_speech;
+        let prev_pin_by_default = self.config.pin_by_default;
+        let live_params_changed = new_cfg.live_speech_source != self.config.live_speech_source
+            || new_cfg.live_speech_engine != self.config.live_speech_engine
+            || new_cfg.stt_api_key != self.config.stt_api_key
+            || new_cfg.stt_base_url != self.config.stt_base_url
+            || new_cfg.stt_model != self.config.stt_model;
         let prev_enabled = self.config.enabled_services();
         self.config = new_cfg;
+        if self.config.pin_by_default != prev_pin_by_default {
+            self.popover_state.pinned = self.config.pin_by_default;
+        }
+        self.refresh_live_model_status();
+
+        if !self.config.enable_live_speech {
+            // Turning Live Speech OFF in Settings immediately stops capture & frees all model RAM.
+            self.live_state.panel_active = false;
+            self.live_state.subtitle_bar_open = false;
+            self.subtitle_bar_target_phys = None;
+            self.subtitle_bar_positioned = false;
+            self.stop_live_speech_session();
+        } else if !was_live_enabled {
+            // User just turned Live Speech ON in Settings -> open Live Speech & start listening immediately!
+            self.open_live_speech_experience(ctx, true);
+        } else if live_params_changed && self.live_state.is_active_session() {
+            self.start_live_speech_session();
+        }
+
         let _ = save_config(&self.config, None, None);
         self.tray.sync_state(&self.config);
         apply_egui_theme(ctx, self.config.theme, self.config.font_size);
@@ -1137,16 +2112,6 @@ impl GlossaApp {
         self.tray.sync_state(&self.config);
     }
 
-    fn toggle_ui_language(&mut self) {
-        let next = self.config.ui_language.toggled();
-        self.config.ui_language = next;
-        if self.settings_state.open {
-            self.settings_state.draft.ui_language = next;
-        }
-        let _ = save_config(&self.config, None, None);
-        self.tray.sync_state(&self.config);
-    }
-
     fn process_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.event_rx.try_recv() {
             match ev {
@@ -1180,6 +2145,23 @@ impl GlossaApp {
                         true,
                         true,
                     );
+                }
+                AppEvent::HoverNaturalTriggered {
+                    text,
+                    physical_x,
+                    physical_y,
+                } => {
+                    self.hover_pill.hide();
+                    self.translate_text(
+                        ctx,
+                        &text,
+                        LangCode::Auto,
+                        LangCode::Auto,
+                        PopoverAnchor::AtFloatIcon(physical_x, physical_y),
+                        true,
+                        true,
+                    );
+                    self.dispatch_natural_english();
                 }
                 AppEvent::HotkeyTriggered {
                     text,
@@ -1215,15 +2197,137 @@ impl GlossaApp {
                                 continue;
                             }
                         }
+                        self.cancel_active_request();
                         self.popover_state.open_empty();
                         self.show_popover_at(ctx, PopoverAnchor::NearPoint(physical_x, physical_y));
+                    } else if self.config.enable_live_speech && self.config.live_speech_auto_listen {
+                        self.open_live_speech_experience(ctx, true);
                     } else {
+                        self.cancel_active_request();
                         self.popover_state.open_empty();
                         self.show_popover_at(ctx, PopoverAnchor::NearPoint(physical_x, physical_y));
                     }
                 }
                 AppEvent::ScreenshotHotkeyTriggered | AppEvent::TrayScreenshot => {
                     self.start_screenshot_capture(ctx);
+                }
+                AppEvent::LiveSpeechHotkeyTriggered | AppEvent::TrayToggleLiveSpeech => {
+                    if !self.config.enable_live_speech {
+                        continue;
+                    }
+                    self.hover_pill.hide();
+                    if self.live_state.subtitle_bar_open {
+                        // Close Subtitle Bar & unload model RAM
+                        self.handle_live_speech_action(ctx, LiveSpeechAction::CloseSubtitleBar);
+                    } else if self.popover_visible && self.live_state.panel_active {
+                        // Already showing Live panel: toggle listening or hide
+                        if self.live_state.is_active_session() {
+                            self.stop_live_speech_session();
+                        } else {
+                            self.start_live_speech_session();
+                        }
+                    } else {
+                        self.open_live_speech_experience(ctx, true);
+                    }
+                }
+                AppEvent::LiveSpeechDownloadProgress {
+                    engine,
+                    downloaded_bytes,
+                    total_bytes,
+                } => {
+                    self.live_state.download_progress = Some((engine, downloaded_bytes, total_bytes));
+                    self.settings_state.model_download_progress =
+                        Some((engine, downloaded_bytes, total_bytes));
+                }
+                AppEvent::LiveSpeechModelReady { engine } => {
+                    if self
+                        .live_state
+                        .download_progress
+                        .is_some_and(|(e, _, _)| e == engine)
+                    {
+                        self.live_state.download_progress = None;
+                    }
+                    if self
+                        .settings_state
+                        .model_download_progress
+                        .is_some_and(|(e, _, _)| e == engine)
+                    {
+                        self.settings_state.model_download_progress = None;
+                    }
+                    self.settings_state.model_status_note = None;
+                    self.refresh_live_model_status();
+                }
+                AppEvent::LiveSpeechModelDownloadFailed { engine, error } => {
+                    if self
+                        .settings_state
+                        .model_download_progress
+                        .is_some_and(|(e, _, _)| e == engine)
+                    {
+                        self.settings_state.model_download_progress = None;
+                    }
+                    self.settings_state.model_status_note = Some(error);
+                }
+                AppEvent::LiveSpeechStatusChanged { state, message } => {
+                    self.live_state.set_status(state, message);
+                }
+                AppEvent::LiveSpeechAudioLevel(level) => {
+                    self.live_state.audio_level = level;
+                }
+                AppEvent::LiveSpeechInterim {
+                    segment_id,
+                    english,
+                } => {
+                    self.live_state.set_interim(segment_id, english.clone());
+                    self.dispatch_live_interim_translation(segment_id, &english);
+                }
+                AppEvent::LiveSpeechFinal {
+                    segment_id,
+                    english,
+                    elapsed_ms,
+                } => {
+                    self.live_state.push_final(segment_id, english.clone(), elapsed_ms);
+                    self.dispatch_live_final_translation(segment_id, &english);
+                }
+                AppEvent::LiveSpeechInterimTranslationDone {
+                    segment_id,
+                    english,
+                    translation,
+                } => {
+                    self.live_state
+                        .set_interim_translation(segment_id, &english, translation);
+                }
+                AppEvent::LiveSpeechTranslationChunk { segment_id, chunk } => {
+                    self.live_state.append_translation_chunk(segment_id, &chunk);
+                }
+                AppEvent::LiveSpeechTranslationDone {
+                    segment_id,
+                    translation,
+                    engine_label,
+                    error,
+                    elapsed_ms,
+                } => {
+                    self.live_state.finish_translation(
+                        segment_id,
+                        translation,
+                        engine_label,
+                        error,
+                        elapsed_ms,
+                    );
+                }
+                AppEvent::LiveSpeechSegmentIgnored { segment_id } => {
+                    self.live_state.remove_segment(segment_id);
+                }
+                AppEvent::LiveSpeechExplainChunk { segment_id, chunk } => {
+                    self.live_state.append_explain_chunk(segment_id, &chunk);
+                }
+                AppEvent::LiveSpeechExplainDone {
+                    segment_id,
+                    explanation,
+                    error,
+                    elapsed_ms,
+                } => {
+                    self.live_state
+                        .finish_explain(segment_id, explanation, error, elapsed_ms);
                 }
                 AppEvent::DismissHoverRequested => {
                     self.hover_pill.hide();
@@ -1301,6 +2405,32 @@ impl GlossaApp {
                         self.popover_state.set_deepseek_result(result);
                     }
                 }
+                AppEvent::NaturalEnglishChunk { request_id, chunk } => {
+                    if request_id == self.natural_request_id {
+                        self.popover_state.append_natural_chunk(&chunk);
+                    }
+                }
+                AppEvent::NaturalEnglishDone { request_id, result } => {
+                    if request_id == self.natural_request_id {
+                        self.popover_state.set_natural_result(result);
+                    }
+                }
+                AppEvent::ExplainSentenceChunk { request_id, chunk } => {
+                    if request_id == self.explain_request_id {
+                        self.popover_state.append_explain_chunk(&chunk);
+                    }
+                }
+                AppEvent::ExplainSentenceDone {
+                    request_id,
+                    explanation,
+                    error,
+                    elapsed_ms,
+                } => {
+                    if request_id == self.explain_request_id {
+                        self.popover_state
+                            .set_explain_result(explanation, error, elapsed_ms);
+                    }
+                }
                 AppEvent::YoudaoDone { request_id, result } => {
                     if request_id == self.request_id {
                         self.popover_state.set_youdao_result(result);
@@ -1317,11 +2447,14 @@ impl GlossaApp {
                 }
                 AppEvent::TrayOpen => {
                     self.hover_pill.hide();
-                    if self.popover_visible {
+                    if self.config.enable_live_speech && self.config.live_speech_auto_listen {
+                        self.open_live_speech_experience(ctx, true);
+                    } else if self.popover_visible {
                         focus_win32_window(self.main_hwnd.load(Ordering::Acquire));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     } else {
                         let (cx, cy) = get_cursor_pos();
+                        self.cancel_active_request();
                         self.popover_state.open_empty();
                         self.show_popover_at(ctx, PopoverAnchor::NearPoint(cx, cy));
                     }
@@ -1352,9 +2485,6 @@ impl GlossaApp {
                     self.last_applied_theme = Some((self.config.theme, self.config.font_size));
                     let _ = save_config(&self.config, None, None);
                     self.tray.sync_state(&self.config);
-                }
-                AppEvent::TrayToggleUiLanguage => {
-                    self.toggle_ui_language();
                 }
                 AppEvent::TrayOpenSettings => {
                     self.hover_pill.hide();
@@ -1400,22 +2530,20 @@ impl eframe::App for GlossaApp {
             let hwnd = find_current_thread_hwnd();
             if hwnd != 0 {
                 self.main_hwnd.store(hwnd, Ordering::Release);
-                if !self.dwm_styled {
-                    apply_win11_dwm_styling(hwnd, self.popover_visible);
-                    self.dwm_styled = true;
-                }
+                self.set_dwm_chrome(self.popover_visible);
                 set_win32_mouse_passthrough(hwnd, self.mouse_passthrough);
             }
-        } else if !self.dwm_styled {
-            let hwnd = self.main_hwnd.load(Ordering::Acquire);
-            if hwnd != 0 {
-                apply_win11_dwm_styling(hwnd, self.popover_visible);
-                self.dwm_styled = true;
-            }
+        } else if self.dwm_chrome_state.is_none() {
+            self.set_dwm_chrome(self.popover_visible);
         }
 
         if let Some((cx, cy)) = self.pending_popover_pos.take() {
-            self.show_popover_at(ctx, PopoverAnchor::NearPoint(cx, cy));
+            if self.pending_auto_live_open {
+                self.pending_auto_live_open = false;
+                self.open_live_speech_experience(ctx, true);
+            } else {
+                self.show_popover_at(ctx, PopoverAnchor::NearPoint(cx, cy));
+            }
         }
 
         self.process_events(ctx);
@@ -1500,6 +2628,16 @@ impl eframe::App for GlossaApp {
         }
 
         // ---- Main Popover Surface ----
+        if self.live_model_checked_engine != self.config.live_speech_engine {
+            self.refresh_live_model_status();
+        }
+        let live_popover_cfg = LivePopoverConfig {
+            enabled: self.config.enable_live_speech,
+            source: self.config.live_speech_source,
+            engine: self.config.live_speech_engine,
+            translator: self.config.live_speech_translator,
+            model_ready: self.live_model_ready_cache,
+        };
         let mut actions = Vec::new();
         egui::CentralPanel::default()
             .frame(egui::Frame::none())
@@ -1509,8 +2647,9 @@ impl eframe::App for GlossaApp {
                         ctx,
                         ui,
                         &mut self.popover_state,
+                        &mut self.live_state,
+                        live_popover_cfg,
                         self.config.theme,
-                        self.config.ui_language,
                         self.config.font_size,
                         self.config.enabled_services(),
                         self.config.auto_translate_screenshot,
@@ -1547,8 +2686,11 @@ impl eframe::App for GlossaApp {
                 PopoverAction::ToggleService(service) => {
                     self.toggle_service(service);
                 }
-                PopoverAction::ToggleUiLanguage => {
-                    self.toggle_ui_language();
+                PopoverAction::RequestNaturalEnglish => {
+                    self.dispatch_natural_english();
+                }
+                PopoverAction::RequestExplainSentence => {
+                    self.dispatch_explain_sentence();
                 }
                 PopoverAction::RequestSettings => {
                     self.open_settings_panel(ctx);
@@ -1579,6 +2721,25 @@ impl eframe::App for GlossaApp {
                 PopoverAction::CopyText(text) => {
                     let _ = set_clipboard_text(&text, 5, 15, false);
                 }
+                PopoverAction::ToggleLivePanel => {
+                    if self.config.enable_live_speech {
+                        let entering = !self.live_state.panel_active;
+                        self.live_state.panel_active = entering;
+                        if entering {
+                            self.popover_state.pinned = true;
+                            if !self.live_state.is_active_session() {
+                                self.start_live_speech_session();
+                            }
+                        } else if !self.live_state.subtitle_bar_open {
+                            // Returning to normal lookup mode unloads the speech model immediately.
+                            self.popover_state.pinned = self.config.pin_by_default;
+                            self.stop_live_speech_session();
+                        }
+                    }
+                }
+                PopoverAction::Live(live_act) => {
+                    self.handle_live_speech_action(ctx, live_act);
+                }
                 PopoverAction::Close => {
                     self.hide_popover(ctx);
                 }
@@ -1589,14 +2750,9 @@ impl eframe::App for GlossaApp {
         if self.settings_state.open {
             let mut settings_action = None;
             let theme = self.config.theme;
-            let settings_title = tr(
-                self.settings_state.draft.ui_language,
-                "Glossa 设置",
-                "Glossa Settings",
-            );
             let mut settings_builder = egui::ViewportBuilder::default()
-                .with_title(settings_title)
-                .with_inner_size([440.0, 640.0])
+                .with_title("Glossa Settings")
+                .with_inner_size([440.0, 620.0])
                 .with_resizable(false)
                 .with_always_on_top();
             if let Some(pos) = self.settings_initial_pos {
@@ -1619,16 +2775,94 @@ impl eframe::App for GlossaApp {
                 },
             );
             if let Some(act) = settings_action {
-                self.settings_initial_pos = None;
                 match act {
                     SettingsAction::Save(cfg) => {
+                        self.settings_initial_pos = None;
                         self.settings_state.open = false;
                         self.apply_saved_settings(ctx, cfg);
                     }
                     SettingsAction::Cancel => {
+                        self.settings_initial_pos = None;
                         self.settings_state.open = false;
                     }
+                    SettingsAction::DownloadLocalModel(engine) => {
+                        self.start_background_model_download(engine);
+                    }
+                    SettingsAction::DeleteLocalModel(engine) => {
+                        if self
+                            .live_session
+                            .as_ref()
+                            .is_some_and(|s| s.params().engine == engine)
+                        {
+                            self.stop_live_speech_session();
+                        }
+                        if let Err(err) = delete_local_model(engine) {
+                            self.settings_state.model_status_note = Some(err);
+                        } else {
+                            self.settings_state.model_status_note = None;
+                        }
+                        self.refresh_live_model_status();
+                    }
                 }
+            }
+        }
+
+        // ---- Compact Floating Subtitle Bar Viewport ----
+        if self.live_state.subtitle_bar_open && self.config.enable_live_speech {
+            let theme = self.config.theme;
+            let font_size = self.config.font_size;
+            let source = self.config.live_speech_source;
+            let translator = self.config.live_speech_translator;
+            let mut sub_builder = egui::ViewportBuilder::default()
+                .with_title(SUBTITLE_BAR_TITLE)
+                .with_decorations(false)
+                .with_transparent(true)
+                .with_always_on_top()
+                .with_taskbar(false)
+                .with_resizable(true)
+                .with_inner_size([SUBTITLE_BAR_DEFAULT_W, SUBTITLE_BAR_DEFAULT_H])
+                .with_min_inner_size([420.0, 88.0]);
+            if let Some(pos) = self.subtitle_bar_initial_pos {
+                sub_builder = sub_builder.with_position(pos);
+            }
+
+            let mut sub_actions = Vec::new();
+            let target_phys = self.subtitle_bar_target_phys;
+            ctx.show_viewport_immediate(
+                egui::ViewportId::from_hash_of("glossa_subtitle_bar"),
+                sub_builder,
+                |vctx, _class| {
+                    if !self.subtitle_bar_positioned {
+                        let sub_hwnd = find_current_thread_hwnd_by_title(SUBTITLE_BAR_TITLE);
+                        if sub_hwnd != 0 {
+                            apply_win11_dwm_styling(sub_hwnd, true);
+                            if let Some((px, py, pw, ph)) = target_phys {
+                                position_win32_no_activate(sub_hwnd, px, py, pw, ph);
+                            }
+                            self.subtitle_bar_positioned = true;
+                        }
+                    }
+                    if vctx.input(|i| i.viewport().close_requested()) {
+                        sub_actions.push(LiveSpeechAction::CloseSubtitleBar);
+                    }
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::none())
+                        .show(vctx, |ui| {
+                            sub_actions.extend(render_subtitle_bar(
+                                vctx,
+                                ui,
+                                &mut self.live_state,
+                                theme,
+                                font_size,
+                                source,
+                                translator,
+                            ));
+                        });
+                },
+            );
+
+            for act in sub_actions {
+                self.handle_live_speech_action(ctx, act);
             }
         }
 
@@ -1679,16 +2913,11 @@ impl eframe::App for GlossaApp {
                         }
                     }
 
-                    let ui_lang = self.config.ui_language;
                     egui::CentralPanel::default()
                         .frame(egui::Frame::none())
                         .show(vctx, |ui| {
-                            shot_action = render_screenshot_overlay(
-                                vctx,
-                                ui,
-                                &mut self.screenshot_state,
-                                ui_lang,
-                            );
+                            shot_action =
+                                render_screenshot_overlay(vctx, ui, &mut self.screenshot_state);
                         });
                 },
             );
@@ -1732,29 +2961,34 @@ impl eframe::App for GlossaApp {
 
         if !self.popover_visible {
             self.set_mouse_passthrough(ctx, true);
-            apply_win11_dwm_styling(self.main_hwnd.load(Ordering::Acquire), false);
+            self.set_dwm_chrome(false);
         }
 
-        // If no visual surface is active, make the root window click-through and hide it so idle
-        // CPU/GPU stay at 0% and no DWM border/shadow remains on screen.
+        // If no visual surface is active, make the root window click-through and hide it once
+        // so idle CPU/GPU stay at 0% and no DWM border/shadow remains on screen.
         let any_surface_active = self.popover_visible
             || self.settings_state.open
             || self.screenshot_state.active
+            || self.live_state.subtitle_bar_open
             || self.pending_screenshot_at.is_some()
             || self.pending_clip_image.is_some();
 
         if !any_surface_active {
             self.set_mouse_passthrough(ctx, true);
-            let raw_hwnd = self.main_hwnd.load(Ordering::Acquire);
-            apply_win11_dwm_styling(raw_hwnd, false);
-            hide_win32_window(raw_hwnd);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.set_dwm_chrome(false);
+            self.set_root_hidden(ctx, true);
         } else {
+            self.set_root_hidden(ctx, false);
             let needs_periodic_repaint = self.popover_state.deepseek_loading
+                || self.popover_state.natural_loading
+                || self.popover_state.explain_loading
                 || self.popover_state.youdao_loading
                 || self.popover_state.any_free_loading()
                 || self.popover_state.ocr_loading
                 || self.popover_state.copied_until.is_some()
+                || self.live_state.is_active_session()
+                || self.live_state.any_explain_loading()
+                || self.settings_state.model_download_progress.is_some()
                 || self.pending_screenshot_at.is_some();
             if needs_periodic_repaint {
                 ctx.request_repaint_after(Duration::from_millis(120));
@@ -1763,6 +2997,10 @@ impl eframe::App for GlossaApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(cancel) = self.live_download_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.stop_live_speech_session();
         self.clip_watcher_stop.store(true, Ordering::Relaxed);
         if let Some(handle) = self.clip_watcher_thread.take() {
             let _ = handle.join();
@@ -2021,6 +3259,24 @@ fn position_and_focus_win32_overlay(raw_hwnd: isize, x: i32, y: i32, w: i32, h: 
 fn position_and_focus_win32_overlay(_raw_hwnd: isize, _x: i32, _y: i32, _w: i32, _h: i32) {}
 
 #[cfg(windows)]
+fn position_win32_no_activate(raw_hwnd: isize, x: i32, y: i32, w: i32, h: i32) {
+    if raw_hwnd == 0 {
+        return;
+    }
+    let w = w.max(200);
+    let h = h.max(72);
+    unsafe {
+        let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
+        // Two-pass SetWindowPos handles mixed-DPI WM_DPICHANGED cleanly without stealing YouTube focus.
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+}
+
+#[cfg(not(windows))]
+fn position_win32_no_activate(_raw_hwnd: isize, _x: i32, _y: i32, _w: i32, _h: i32) {}
+
+#[cfg(windows)]
 fn move_and_show_win32_window(raw_hwnd: isize, x: i32, y: i32, w: i32, h: i32) {
     if raw_hwnd == 0 {
         return;
@@ -2113,9 +3369,83 @@ fn should_ocr_clipboard_on_hotkey(
     auto_translate_screenshot && has_image && !has_text
 }
 
+/// Resolve the target English sentence/expression and optional Chinese context hint for the
+/// Popover `Explain` button across both `EN -> ZH` (words, phrases, sentences) and `ZH -> EN`
+/// (explaining the translated English output with the original Chinese as context).
+fn resolve_popover_explain_input(state: &PopoverState) -> Option<(String, Option<String>, bool)> {
+    let cleaned = state.translated_query.trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    let completed_translation = state
+        .deepseek_result
+        .as_ref()
+        .filter(|r| r.error.is_none() && !r.translation.trim().is_empty())
+        .map(|r| r.translation.trim().to_string())
+        .or_else(|| {
+            state
+                .youdao_result
+                .as_ref()
+                .filter(|r| r.error.is_none())
+                .map(YoudaoDictResult::primary_copy_text)
+                .filter(|t| !t.trim().is_empty())
+                .map(|t| t.trim().to_string())
+        })
+        .or_else(|| {
+            state
+                .free_results
+                .iter()
+                .flatten()
+                .find(|r| r.error.is_none() && !r.translation.trim().is_empty())
+                .map(|r| r.translation.trim().to_string())
+        });
+
+    let is_zh_to_en = state
+        .active_pair
+        .is_some_and(|p| p.source == LangCode::Zh && p.target == LangCode::En);
+
+    if is_zh_to_en {
+        if let Some(en_tr) = completed_translation {
+            return Some((en_tr, Some(cleaned.to_string()), true));
+        }
+        let streaming = state.deepseek_streaming_text.trim();
+        if !streaming.is_empty() {
+            return Some((streaming.to_string(), Some(cleaned.to_string()), false));
+        }
+        return Some((cleaned.to_string(), None, false));
+    }
+
+    Some((cleaned.to_string(), completed_translation, true))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn popover_explain_input_handles_zh_to_en_and_en_to_zh_queries() {
+        // ZH -> EN: explains the translated English sentence using original Chinese as context
+        let mut st = PopoverState::default();
+        st.set_query("我想让一只手从他裤裆里长出来", LanguagePair::new(LangCode::Zh, LangCode::En), true);
+        st.set_deepseek_result(DeepSeekResult {
+            query: "我想让一只手从他裤裆里长出来".to_string(),
+            translation: "I want a hand to grow out of his crotch.".to_string(),
+            ..Default::default()
+        });
+        let (target, hint, cacheable) = resolve_popover_explain_input(&st).unwrap();
+        assert_eq!(target, "I want a hand to grow out of his crotch.");
+        assert_eq!(hint.as_deref(), Some("我想让一只手从他裤裆里长出来"));
+        assert!(cacheable);
+
+        // EN -> ZH single word: also supported!
+        let mut st2 = PopoverState::default();
+        st2.set_query("serendipity", LanguagePair::new(LangCode::En, LangCode::Zh), true);
+        let (target2, hint2, cacheable2) = resolve_popover_explain_input(&st2).unwrap();
+        assert_eq!(target2, "serendipity");
+        assert!(hint2.is_none());
+        assert!(cacheable2);
+    }
 
     #[test]
     fn hotkey_clipboard_ocr_respects_auto_translate_screenshot_setting() {

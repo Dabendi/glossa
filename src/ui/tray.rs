@@ -37,8 +37,7 @@ mod win32_tray {
     };
 
     use super::render_glossa_icon_bgra;
-    use crate::models::{AppConfig, AppEvent, ThemeMode, UiLanguage};
-    use crate::ui::i18n::tr;
+    use crate::models::{AppConfig, AppEvent, ThemeMode};
 
     const TRAY_UID: u32 = 1;
     const WM_TRAY_ICON: u32 = WM_APP + 1;
@@ -50,11 +49,11 @@ mod win32_tray {
 
     const ID_OPEN: usize = 1001;
     const ID_SCREENSHOT: usize = 1002;
+    const ID_LIVE_SPEECH: usize = 1009;
     const ID_HOVER: usize = 1003;
     const ID_AUTO_SCREENSHOT: usize = 1004;
     const ID_AUTOSTART: usize = 1005;
     const ID_THEME: usize = 1006;
-    const ID_UI_LANGUAGE: usize = 1009;
     const ID_SETTINGS: usize = 1007;
     const ID_QUIT: usize = 1008;
 
@@ -64,9 +63,10 @@ mod win32_tray {
         auto_translate_screenshot: bool,
         auto_start: bool,
         theme: ThemeMode,
-        ui_language: UiLanguage,
         hotkey_display: String,
         screenshot_hotkey_display: String,
+        enable_live_speech: bool,
+        live_speech_hotkey_display: String,
     }
 
     impl TrayMenuState {
@@ -76,7 +76,6 @@ mod win32_tray {
                 auto_translate_screenshot: cfg.auto_translate_screenshot,
                 auto_start: cfg.auto_start,
                 theme: cfg.theme,
-                ui_language: cfg.ui_language,
                 hotkey_display: if cfg.hotkey_display.trim().is_empty() {
                     "Ctrl+Alt+D".to_owned()
                 } else {
@@ -87,20 +86,20 @@ mod win32_tray {
                 } else {
                     cfg.screenshot_hotkey_display.clone()
                 },
+                enable_live_speech: cfg.enable_live_speech,
+                live_speech_hotkey_display: if cfg.live_speech_hotkey_display.trim().is_empty() {
+                    "Ctrl+Alt+L".to_owned()
+                } else {
+                    cfg.live_speech_hotkey_display.clone()
+                },
             }
         }
 
         fn tooltip(&self) -> String {
-            match self.ui_language {
-                UiLanguage::Zh => format!(
-                    "Glossa · {} 翻译 · {} 截图翻译",
-                    self.hotkey_display, self.screenshot_hotkey_display
-                ),
-                UiLanguage::En => format!(
-                    "Glossa · {} translate · {} screenshot",
-                    self.hotkey_display, self.screenshot_hotkey_display
-                ),
-            }
+            format!(
+                "Glossa · {} translate · {} screenshot",
+                self.hotkey_display, self.screenshot_hotkey_display
+            )
         }
     }
 
@@ -208,32 +207,21 @@ mod win32_tray {
                 return;
             };
 
-            let lang = snapshot.ui_language;
-            let open_txt = to_wide(tr(lang, "打开 Glossa", "Open Glossa"));
+            let open_txt = to_wide("Open Glossa");
             let screenshot_txt = to_wide(&format!(
-                "{} ({})",
-                tr(lang, "截图翻译", "Screenshot Translate"),
+                "Screenshot Translate ({})",
                 snapshot.screenshot_hotkey_display
             ));
-            let hover_txt = to_wide(tr(lang, "划词悬浮图标", "Hover icon on selection"));
-            let auto_ss_txt = to_wide(tr(
-                lang,
-                "自动翻译剪贴板截图",
-                "Auto-translate screenshots",
+            let live_txt = to_wide(&format!(
+                "Live Speech Translate ({})",
+                snapshot.live_speech_hotkey_display
             ));
-            let autostart_txt = to_wide(tr(
-                lang,
-                "开机自动启动",
-                "Launch at Windows startup",
-            ));
-            let theme_txt = to_wide(tr(lang, "曜石深色主题", "Obsidian Slate theme"));
-            let lang_txt = to_wide(tr(
-                lang,
-                "界面语言：切换为 English",
-                "UI Language: Switch to 简体中文",
-            ));
-            let settings_txt = to_wide(tr(lang, "设置...", "Settings..."));
-            let quit_txt = to_wide(tr(lang, "退出 Glossa", "Quit Glossa"));
+            let hover_txt = to_wide("Hover icon on selection");
+            let auto_ss_txt = to_wide("Auto-translate screenshots");
+            let autostart_txt = to_wide("Launch at Windows startup");
+            let theme_txt = to_wide("Obsidian Slate theme");
+            let settings_txt = to_wide("Settings...");
+            let quit_txt = to_wide("Quit Glossa");
 
             let check_flag = |checked: bool| {
                 MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED }
@@ -247,6 +235,14 @@ mod win32_tray {
                 ID_SCREENSHOT,
                 PCWSTR(screenshot_txt.as_ptr()),
             );
+            if snapshot.enable_live_speech {
+                let _ = AppendMenuW(
+                    hmenu,
+                    MF_STRING,
+                    ID_LIVE_SPEECH,
+                    PCWSTR(live_txt.as_ptr()),
+                );
+            }
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(
                 hmenu,
@@ -271,12 +267,6 @@ mod win32_tray {
                 check_flag(snapshot.theme == ThemeMode::Dark),
                 ID_THEME,
                 PCWSTR(theme_txt.as_ptr()),
-            );
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING,
-                ID_UI_LANGUAGE,
-                PCWSTR(lang_txt.as_ptr()),
             );
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(hmenu, MF_STRING, ID_SETTINGS, PCWSTR(settings_txt.as_ptr()));
@@ -305,13 +295,13 @@ mod win32_tray {
             match cmd.0 as usize {
                 ID_OPEN => emit(AppEvent::TrayOpen),
                 ID_SCREENSHOT => emit(AppEvent::TrayScreenshot),
+                ID_LIVE_SPEECH => emit(AppEvent::TrayToggleLiveSpeech),
                 ID_HOVER => emit(AppEvent::TrayToggleHover(!snapshot.enable_hover_icon)),
                 ID_AUTO_SCREENSHOT => emit(AppEvent::TrayToggleAutoScreenshot(
                     !snapshot.auto_translate_screenshot,
                 )),
                 ID_AUTOSTART => emit(AppEvent::TrayToggleAutostart(!snapshot.auto_start)),
                 ID_THEME => emit(AppEvent::TrayToggleTheme),
-                ID_UI_LANGUAGE => emit(AppEvent::TrayToggleUiLanguage),
                 ID_SETTINGS => emit(AppEvent::TrayOpenSettings),
                 ID_QUIT => emit(AppEvent::TrayQuit),
                 _ => {}

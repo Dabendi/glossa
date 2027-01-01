@@ -11,14 +11,14 @@ use egui::{
     ViewportCommand,
 };
 
+use crate::lang::is_english_sentence_query;
 use crate::models::{
-    DeepSeekResult, EnabledServices, FreeServiceKind, LangCode, LanguagePair,
-    SimpleTranslateResult, ThemeMode, TranslationService, UiLanguage, YoudaoDictResult,
+    DeepSeekResult, EnabledServices, FreeServiceKind, LangCode, LanguagePair, LiveAudioSource,
+    LiveSpeechRuntimeState, NaturalEnglishResult, NaturalEnglishVariant, SimpleTranslateResult,
+    SpeechEngineKind, ThemeMode, TranslationService, YoudaoDictResult,
 };
-use crate::ui::i18n::{
-    char_count_label, examples_toggle_label, free_service_display_name, service_display_name,
-    service_short_label, service_toggle_tooltip, tr,
-};
+use crate::providers::deepseek::parse_natural_english_variants;
+use crate::ui::live_speech::{render_live_panel, LiveSpeechAction, LiveSpeechUiState};
 use crate::ui::theme::{paint_glossa_mark, tokens, ThemeTokens};
 
 const COPY_FEEDBACK_DURATION: Duration = Duration::from_millis(1200);
@@ -85,8 +85,8 @@ impl LangOverrideMode {
         }
     }
 
-    /// Sleek stationery pill label (`自动 · EN → 中文` / `Auto · EN → 中文`) rendered inside the header bar.
-    fn pill_display_label(self, active_pair: Option<LanguagePair>, ui_lang: UiLanguage) -> String {
+    /// Sleek stationery pill label (`Auto · EN → 中文`) rendered inside the header bar.
+    fn pill_display_label(self, active_pair: Option<LanguagePair>) -> String {
         match self {
             LangOverrideMode::Auto => {
                 let effective = match active_pair {
@@ -97,7 +97,7 @@ impl LangOverrideMode {
                     }
                     _ => LanguagePair::new(LangCode::En, LangCode::Zh),
                 };
-                format!("{} · {}", tr(ui_lang, "自动", "Auto"), effective.badge_label())
+                format!("Auto · {}", effective.badge_label())
             }
             LangOverrideMode::EnToZh => "EN → 中文".to_owned(),
             LangOverrideMode::ZhToEn => "中文 → EN".to_owned(),
@@ -117,18 +117,44 @@ pub enum PopoverAction {
     RequestScreenshot,
     ToggleAutoScreenshot,
     ToggleService(TranslationService),
-    ToggleUiLanguage,
+    RequestNaturalEnglish,
+    RequestExplainSentence,
     RequestSettings,
     ToggleTheme,
     CopyText(String),
+    ToggleLivePanel,
+    Live(LiveSpeechAction),
     StartDrag,
     Close,
+}
+
+/// Live Speech configuration snapshot passed into `render_popover` when Live Speech is enabled.
+#[derive(Debug, Clone, Copy)]
+pub struct LivePopoverConfig {
+    pub enabled: bool,
+    pub source: LiveAudioSource,
+    pub engine: SpeechEngineKind,
+    pub translator: TranslationService,
+    pub model_ready: bool,
+}
+
+impl Default for LivePopoverConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            source: LiveAudioSource::SystemAudio,
+            engine: SpeechEngineKind::LocalMoonshineTiny,
+            translator: TranslationService::DeepSeek,
+            model_ready: false,
+        }
+    }
 }
 
 /// Mutable presentation state for the translation popover.
 #[derive(Debug, Clone, Default)]
 pub struct PopoverState {
     pub query_text: String,
+    pub translated_query: String,
     pub lang_mode: LangOverrideMode,
     pub active_pair: Option<LanguagePair>,
     pub pinned: bool,
@@ -137,6 +163,16 @@ pub struct PopoverState {
     pub deepseek_loading: bool,
     pub deepseek_streaming_text: String,
     pub deepseek_result: Option<DeepSeekResult>,
+    pub natural_expanded: bool,
+    pub natural_loading: bool,
+    pub natural_streaming_text: String,
+    pub natural_result: Option<NaturalEnglishResult>,
+    pub explain_expanded: bool,
+    pub explain_loading: bool,
+    pub explain_query: String,
+    pub explain_text: String,
+    pub explain_error: Option<String>,
+    pub explain_elapsed_ms: u64,
     pub youdao_loading: bool,
     pub youdao_result: Option<YoudaoDictResult>,
     pub free_loading: [bool; 3],
@@ -168,12 +204,24 @@ impl PopoverState {
     /// Reset the popover into clean ready-to-type mode.
     pub fn open_empty(&mut self) {
         self.query_text.clear();
+        self.translated_query.clear();
         self.lang_mode = LangOverrideMode::Auto;
+        self.active_pair = None;
         self.ocr_loading = false;
         self.ocr_error = None;
         self.deepseek_loading = false;
         self.deepseek_streaming_text.clear();
         self.deepseek_result = None;
+        self.natural_expanded = false;
+        self.natural_loading = false;
+        self.natural_streaming_text.clear();
+        self.natural_result = None;
+        self.explain_expanded = false;
+        self.explain_loading = false;
+        self.explain_query.clear();
+        self.explain_text.clear();
+        self.explain_error = None;
+        self.explain_elapsed_ms = 0;
         self.youdao_loading = false;
         self.youdao_result = None;
         self.free_loading = [false; 3];
@@ -193,9 +241,21 @@ impl PopoverState {
         pair: LanguagePair,
         reset_lang_mode: bool,
     ) {
-        self.query_text = text.into();
+        let q = text.into();
+        self.translated_query = q.trim().to_string();
+        self.query_text = q;
         self.ocr_loading = false;
         self.ocr_error = None;
+        self.natural_expanded = false;
+        self.natural_loading = false;
+        self.natural_streaming_text.clear();
+        self.natural_result = None;
+        self.explain_expanded = false;
+        self.explain_loading = false;
+        self.explain_query.clear();
+        self.explain_text.clear();
+        self.explain_error = None;
+        self.explain_elapsed_ms = 0;
         if pair.source != LangCode::Auto && pair.target != LangCode::Auto {
             self.active_pair = Some(pair);
         }
@@ -206,11 +266,22 @@ impl PopoverState {
 
     /// Enter immediate screenshot OCR recognition state.
     pub fn set_ocr_loading(&mut self) {
+        self.translated_query.clear();
         self.ocr_loading = true;
         self.ocr_error = None;
         self.deepseek_loading = false;
         self.deepseek_streaming_text.clear();
         self.deepseek_result = None;
+        self.natural_expanded = false;
+        self.natural_loading = false;
+        self.natural_streaming_text.clear();
+        self.natural_result = None;
+        self.explain_expanded = false;
+        self.explain_loading = false;
+        self.explain_query.clear();
+        self.explain_text.clear();
+        self.explain_error = None;
+        self.explain_elapsed_ms = 0;
         self.youdao_loading = false;
         self.youdao_result = None;
         self.free_loading = [false; 3];
@@ -257,6 +328,101 @@ impl PopoverState {
             self.deepseek_streaming_text = res.translation.clone();
         }
         self.deepseek_result = Some(res);
+    }
+
+    /// Cancel any in-flight Natural English loading state (e.g., when API settings change).
+    pub fn cancel_natural_loading(&mut self) {
+        if self.natural_loading {
+            self.natural_loading = false;
+            self.natural_streaming_text.clear();
+            if self.natural_result.is_none() {
+                self.natural_expanded = false;
+            }
+        }
+    }
+
+    /// Put the Natural English subsection into loading/streaming state.
+    pub fn set_natural_loading(&mut self) {
+        self.natural_expanded = true;
+        self.natural_loading = true;
+        self.natural_streaming_text.clear();
+        self.natural_result = None;
+    }
+
+    /// Append a streamed token chunk to the Natural English subsection.
+    pub fn append_natural_chunk(&mut self, chunk: impl AsRef<str>) {
+        let chunk = chunk.as_ref();
+        if chunk.is_empty() {
+            return;
+        }
+        self.natural_expanded = true;
+        self.natural_loading = true;
+        self.natural_streaming_text.push_str(chunk);
+    }
+
+    /// Finalize the Natural English subsection with parsed variants or an error.
+    pub fn set_natural_result(&mut self, res: NaturalEnglishResult) {
+        self.natural_expanded = true;
+        self.natural_loading = false;
+        if res.error.is_some() {
+            self.natural_streaming_text.clear();
+        } else {
+            self.natural_streaming_text = res.raw_text.clone();
+        }
+        self.natural_result = Some(res);
+    }
+
+    /// Cancel any in-flight sentence explanation request (e.g., when API settings change).
+    pub fn cancel_explain_loading(&mut self) {
+        if self.explain_loading {
+            self.explain_loading = false;
+            self.explain_query.clear();
+            self.explain_text.clear();
+            self.explain_error = None;
+            self.explain_expanded = false;
+        }
+    }
+
+    /// Put the DeepSeek Explain subsection into loading/streaming state.
+    pub fn set_explain_loading(&mut self, query: impl Into<String>) {
+        self.explain_expanded = true;
+        self.explain_loading = true;
+        self.explain_query = query.into();
+        self.explain_text.clear();
+        self.explain_error = None;
+        self.explain_elapsed_ms = 0;
+    }
+
+    /// Append a streamed token chunk to the DeepSeek Explain subsection.
+    pub fn append_explain_chunk(&mut self, chunk: impl AsRef<str>) {
+        let chunk = chunk.as_ref();
+        if chunk.is_empty() {
+            return;
+        }
+        self.explain_expanded = true;
+        self.explain_loading = true;
+        self.explain_text.push_str(chunk);
+    }
+
+    /// Finalize the DeepSeek Explain subsection with full explanation or error.
+    pub fn set_explain_result(
+        &mut self,
+        explanation: String,
+        error: Option<String>,
+        elapsed_ms: u64,
+    ) {
+        self.explain_expanded = true;
+        self.explain_loading = false;
+        self.explain_elapsed_ms = elapsed_ms;
+        if error.is_some() {
+            self.explain_error = error;
+            self.explain_text.clear();
+        } else {
+            self.explain_error = None;
+            if !explanation.is_empty() {
+                self.explain_text = explanation;
+            }
+        }
     }
 
     /// Put the Youdao Dictionary card into loading state.
@@ -356,6 +522,50 @@ impl PopoverState {
             }
         }
 
+        if (self.natural_expanded || self.natural_loading)
+            && is_english_sentence_query(&self.translated_query, self.active_pair)
+        {
+            total += 44.0; // divider + Natural English subheader
+            if self.natural_loading && self.natural_streaming_text.is_empty() {
+                total += 24.0;
+            } else if let Some(res) = &self.natural_result {
+                if let Some(err) = &res.error {
+                    let lines =
+                        estimate_wrapped_lines(err, content_w - 12.0, base_px - 1.0) as f32;
+                    total += 16.0 + lines * line_h;
+                } else if !res.variants.is_empty() {
+                    for v in &res.variants {
+                        let lines =
+                            estimate_wrapped_lines(&v.text, content_w - 172.0, base_px) as f32;
+                        total += lines * (base_px * 1.44) + 20.0;
+                    }
+                } else if !res.raw_text.is_empty() {
+                    let lines =
+                        estimate_wrapped_lines(&res.raw_text, content_w, base_px) as f32;
+                    total += lines * line_h;
+                }
+            } else if !self.natural_streaming_text.is_empty() {
+                let lines =
+                    estimate_wrapped_lines(&self.natural_streaming_text, content_w, base_px) as f32;
+                total += lines * line_h + 16.0;
+            }
+        }
+
+        if (self.explain_expanded || self.explain_loading)
+            && !self.translated_query.trim().is_empty()
+        {
+            total += 44.0;
+            if self.explain_loading && self.explain_text.is_empty() {
+                total += 24.0;
+            } else if let Some(err) = &self.explain_error {
+                let lines = estimate_wrapped_lines(err, content_w - 12.0, base_px - 1.0) as f32;
+                total += 16.0 + lines * line_h;
+            } else if !self.explain_text.is_empty() {
+                let lines = estimate_wrapped_lines(&self.explain_text, content_w, base_px) as f32;
+                total += lines * line_h + 18.0;
+            }
+        }
+
         if show_deepseek && show_youdao {
             total += 1.0;
         }
@@ -440,6 +650,11 @@ impl PopoverState {
             && !self.deepseek_loading
             && self.deepseek_streaming_text.is_empty()
             && self.deepseek_result.is_none()
+            && !self.natural_loading
+            && self.natural_streaming_text.is_empty()
+            && self.natural_result.is_none()
+            && !self.explain_loading
+            && self.explain_text.is_empty()
             && !self.youdao_loading
             && self.youdao_result.is_none()
             && !self.any_free_loading()
@@ -572,8 +787,9 @@ pub fn render_popover(
     ctx: &Context,
     ui: &mut Ui,
     state: &mut PopoverState,
+    live_state: &mut LiveSpeechUiState,
+    live_cfg: LivePopoverConfig,
     theme: ThemeMode,
-    ui_lang: UiLanguage,
     font_size: u32,
     services: EnabledServices,
     auto_translate_screenshot: bool,
@@ -603,6 +819,7 @@ pub fn render_popover(
     let mut measured_results_natural_h = 0.0_f32;
     let mut layout_needs_settle = false;
     let is_empty = state.is_idle_empty();
+    let show_live_panel = live_cfg.enabled && live_state.panel_active;
 
     let active_services: Vec<TranslationService> = TranslationService::ALL
         .into_iter()
@@ -621,8 +838,37 @@ pub fn render_popover(
                 compute_source_box_max_height(body_h, is_empty, active_services.len());
 
             // 1. Draggable 40px header bar
-            render_header(ctx, ui, state, theme, ui_lang, &t, &mut actions);
+            render_header(
+                ctx,
+                ui,
+                state,
+                live_cfg.enabled,
+                show_live_panel,
+                live_state.runtime_state,
+                theme,
+                &t,
+                &mut actions,
+            );
             paint_hairline(ui, t.border_subtle);
+
+            if show_live_panel {
+                let live_actions = render_live_panel(
+                    ctx,
+                    ui,
+                    live_state,
+                    theme,
+                    font_size,
+                    live_cfg.source,
+                    live_cfg.engine,
+                    live_cfg.translator,
+                    live_cfg.model_ready,
+                );
+                for la in live_actions {
+                    actions.push(PopoverAction::Live(la));
+                }
+                measured_results_natural_h = body_h;
+                return;
+            }
 
             // 2. Inset source input band + compact action bar
             measured_source_h = render_source_band(
@@ -630,7 +876,6 @@ pub fn render_popover(
                 ui,
                 state,
                 theme,
-                ui_lang,
                 base_px,
                 source_box_max_h,
                 auto_translate_screenshot,
@@ -640,8 +885,7 @@ pub fn render_popover(
             paint_hairline(ui, t.border_subtle);
 
             // 3. Interactive service toggle strip (choose any combination of free & AI services)
-            measured_strip_h =
-                render_service_toggle_strip(ui, services, ui_lang, &t, &mut actions);
+            measured_strip_h = render_service_toggle_strip(ui, services, &t, &mut actions);
             paint_hairline(ui, t.border_subtle);
 
             let results_avail_h = ui.available_height().max(0.0);
@@ -656,11 +900,7 @@ pub fn render_popover(
                     if is_empty {
                         measured_results_natural_h = render_centered_hint(
                             ui,
-                            tr(
-                                ui_lang,
-                                "Enter 翻译 · Shift+Enter 换行 · Ctrl+Alt+S 截图翻译",
-                                "Enter to translate · Shift+Enter newline · Ctrl+Alt+S screenshot",
-                            ),
+                            "Enter to translate · Shift+Enter newline · Ctrl+Alt+S screenshot",
                             base_px,
                             results_avail_h,
                             &t,
@@ -680,13 +920,9 @@ pub fn render_popover(
                                     ui.spacing_mut().item_spacing.x = 8.0;
                                     paint_pulsing_dots(ctx, ui, t.accent_cobalt);
                                     ui.label(
-                                        RichText::new(tr(
-                                            ui_lang,
-                                            "正在识别截图中的文字…",
-                                            "Recognizing text from screenshot…",
-                                        ))
-                                        .size((base_px - 1.5).max(11.0))
-                                        .color(t.accent_cobalt),
+                                        RichText::new("Recognizing text from screenshot…")
+                                            .size((base_px - 1.5).max(11.0))
+                                            .color(t.accent_cobalt),
                                     );
                                 });
                             });
@@ -710,11 +946,7 @@ pub fn render_popover(
                         measured_results_natural_h = ocr_h
                             + render_centered_hint(
                                 ui,
-                                tr(
-                                    ui_lang,
-                                    "未启用任何翻译服务，请点击上方服务标签开启。",
-                                    "No translation services enabled. Click any service above to enable it.",
-                                ),
+                                "No translation services enabled. Click any service above to enable it.",
                                 base_px,
                                 (results_avail_h - ocr_h).max(0.0),
                                 &t,
@@ -754,6 +986,24 @@ pub fn render_popover(
 
                     let bands_avail_h = (results_avail_h - ocr_h).max(0.0);
                     let alloc_heights = allocate_n_band_heights(bands_avail_h, &prev_naturals);
+                    let primary_host = if services.deepseek {
+                        Some(TranslationService::DeepSeek)
+                    } else {
+                        active_services.first().copied()
+                    };
+                    let natural_host = if is_english_sentence_query(
+                        &state.translated_query,
+                        state.active_pair,
+                    ) {
+                        primary_host
+                    } else {
+                        None
+                    };
+                    let explain_host = if !state.translated_query.trim().is_empty() {
+                        primary_host
+                    } else {
+                        None
+                    };
 
                     measured_results_natural_h = ocr_h;
 
@@ -764,6 +1014,8 @@ pub fn render_popover(
                         }
                         let min_h = alloc_heights.get(idx).copied().unwrap_or(0.0);
                         let prev_nat = prev_naturals[idx];
+                        let is_natural_host = natural_host == Some(svc);
+                        let is_explain_host = explain_host == Some(svc);
 
                         let measured_nat = match svc {
                             TranslationService::DeepSeek => {
@@ -771,10 +1023,11 @@ pub fn render_popover(
                                     ctx,
                                     ui,
                                     state,
-                                    ui_lang,
                                     base_px,
                                     min_h,
                                     prev_nat,
+                                    is_natural_host,
+                                    is_explain_host,
                                     &t,
                                     &mut actions,
                                 );
@@ -789,10 +1042,11 @@ pub fn render_popover(
                                     ctx,
                                     ui,
                                     state,
-                                    ui_lang,
                                     base_px,
                                     min_h,
                                     prev_nat,
+                                    is_natural_host,
+                                    is_explain_host,
                                     &t,
                                     &mut actions,
                                 );
@@ -815,10 +1069,11 @@ pub fn render_popover(
                                     ui,
                                     state,
                                     kind,
-                                    ui_lang,
                                     base_px,
                                     min_h,
                                     prev_nat,
+                                    is_natural_host,
+                                    is_explain_host,
                                     &t,
                                     &mut actions,
                                 );
@@ -870,7 +1125,6 @@ pub fn render_popover(
 fn render_service_toggle_strip(
     ui: &mut Ui,
     services: EnabledServices,
-    ui_lang: UiLanguage,
     t: &ThemeTokens,
     actions: &mut Vec<PopoverAction>,
 ) -> f32 {
@@ -888,60 +1142,22 @@ fn render_service_toggle_strip(
                 ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
                 for svc in TranslationService::ALL {
                     let enabled = services.is_enabled(svc);
-                    if service_toggle_pill(ui, svc, enabled, ui_lang, t).clicked() {
+                    if service_toggle_pill(ui, svc, enabled, t).clicked() {
                         actions.push(PopoverAction::ToggleService(svc));
                     }
-                }
-                if ui_lang_switch_pill(ui, ui_lang, t).clicked() {
-                    actions.push(PopoverAction::ToggleUiLanguage);
                 }
             });
         });
     resp.response.rect.height()
 }
 
-fn ui_lang_switch_pill(ui: &mut Ui, ui_lang: UiLanguage, t: &ThemeTokens) -> egui::Response {
-    let label = match ui_lang {
-        UiLanguage::Zh => "中/EN",
-        UiLanguage::En => "EN/中",
-    };
-    let font = FontId::proportional(10.5);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font.clone(), t.ink_secondary);
-    let size = Vec2::new(galley.size().x + 14.0, 21.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-
-    let (bg, border, fg) = if resp.is_pointer_button_down_on() {
-        (t.surface_pressed, t.accent_cobalt, t.accent_cobalt)
-    } else if resp.hovered() {
-        (t.surface_hover, t.ink_muted, t.ink_primary)
-    } else {
-        (t.canvas, t.border, t.ink_secondary)
-    };
-
-    ui.painter().rect_filled(rect, Rounding::same(6.0), bg);
-    ui.painter()
-        .rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0_f32, border));
-    ui.painter()
-        .text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
-
-    resp.on_hover_text(tr(
-        ui_lang,
-        "界面语言：简体中文（点击切换为 English）",
-        "UI Language: English (click to switch to 简体中文)",
-    ))
-}
-
 fn service_toggle_pill(
     ui: &mut Ui,
     service: TranslationService,
     enabled: bool,
-    ui_lang: UiLanguage,
     t: &ThemeTokens,
 ) -> egui::Response {
-    let label = service_short_label(service, ui_lang);
+    let label = service.short_label();
     let font = FontId::proportional(11.0);
     let (accent, accent_soft, accent_border) = service_palette(service, t);
     let galley = ui
@@ -988,7 +1204,9 @@ fn service_toggle_pill(
         fg,
     );
 
-    resp.on_hover_text(service_toggle_tooltip(service, enabled, ui_lang))
+    let kind_tag = if service.is_free() { "Free" } else { "API key" };
+    let state_word = if enabled { "ON — click to disable" } else { "OFF — click to enable" };
+    resp.on_hover_text(format!("{} ({kind_tag}): {state_word}", service.display_name()))
 }
 
 fn render_centered_hint(
@@ -1057,12 +1275,15 @@ fn paint_hairline(ui: &mut Ui, color: Color32) {
     ui.painter().rect_filled(rect, Rounding::ZERO, color);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_header(
-    _ctx: &Context,
+    ctx: &Context,
     ui: &mut Ui,
     state: &mut PopoverState,
+    live_enabled: bool,
+    live_panel_active: bool,
+    live_runtime_state: LiveSpeechRuntimeState,
     theme: ThemeMode,
-    ui_lang: UiLanguage,
     t: &ThemeTokens,
     actions: &mut Vec<PopoverAction>,
 ) {
@@ -1122,23 +1343,44 @@ fn render_header(
 
     header_ui.add_space(2.0);
 
-    // Interactive language direction pill
-    let lang_label = state.lang_mode.pill_display_label(state.active_pair, ui_lang);
-    let is_locked = state.lang_mode != LangOverrideMode::Auto;
-    let pill_resp = render_lang_pill(&mut header_ui, &lang_label, is_locked, t).on_hover_text(tr(
-        ui_lang,
-        "点击切换翻译方向（自动 / EN→中文 / 中文→EN）",
-        "Click to cycle translation direction (Auto / EN→中文 / 中文→EN)",
-    ));
-    if pill_resp.clicked() {
-        state.lang_mode = state.lang_mode.cycle();
-        let trimmed = state.query_text.trim().to_owned();
-        if !trimmed.is_empty() {
-            actions.push(PopoverAction::SubmitQuery {
-                text: trimmed,
-                override_source: state.lang_mode.source(),
-                override_target: state.lang_mode.target(),
-            });
+    // Interactive language direction pill (hidden on narrow widths when Live mode is open)
+    let mut pill_over = false;
+    if !live_panel_active || header_width >= 430.0 {
+        let lang_label = if live_enabled && header_width < 430.0 {
+            "EN → 中文".to_owned()
+        } else {
+            state.lang_mode.pill_display_label(state.active_pair)
+        };
+        let is_locked = state.lang_mode != LangOverrideMode::Auto;
+        let pill_resp = render_lang_pill(&mut header_ui, &lang_label, is_locked, t)
+            .on_hover_text("Click to cycle translation direction (Auto / EN→中文 / 中文→EN)");
+        pill_over = pill_resp.hovered() || pill_resp.is_pointer_button_down_on() || pill_resp.clicked();
+        if pill_resp.clicked() {
+            state.lang_mode = state.lang_mode.cycle();
+            let trimmed = state.query_text.trim().to_owned();
+            if !trimmed.is_empty() {
+                actions.push(PopoverAction::SubmitQuery {
+                    text: trimmed,
+                    override_source: state.lang_mode.source(),
+                    override_target: state.lang_mode.target(),
+                });
+            }
+        }
+    }
+
+    // Live Speech toggle pill (shown ONLY when Live Speech is enabled in Settings!)
+    let mut live_over = false;
+    if live_enabled {
+        let live_resp = render_live_header_pill(
+            ctx,
+            &mut header_ui,
+            live_panel_active,
+            live_runtime_state,
+            t,
+        );
+        live_over = live_resp.hovered() || live_resp.is_pointer_button_down_on() || live_resp.clicked();
+        if live_resp.clicked() {
+            actions.push(PopoverAction::ToggleLivePanel);
         }
     }
 
@@ -1161,15 +1403,15 @@ fn render_header(
         HeaderIcon::Screenshot,
         false,
         t,
-        tr(ui_lang, "截图翻译 (Ctrl+Alt+S)", "Screenshot translate (Ctrl+Alt+S)"),
+        "Screenshot translate (Ctrl+Alt+S)",
     );
     if shot_resp.clicked() {
         actions.push(PopoverAction::RequestScreenshot);
     }
 
     let theme_tip = match theme {
-        ThemeMode::Light => tr(ui_lang, "切换为曜石深色主题", "Switch to Obsidian Dark"),
-        ThemeMode::Dark => tr(ui_lang, "切换为瓷白浅色主题", "Switch to Porcelain Light"),
+        ThemeMode::Light => "Switch to Obsidian Dark",
+        ThemeMode::Dark => "Switch to Porcelain Light",
     };
     let theme_resp = header_icon_button(&mut header_ui, HeaderIcon::Theme, false, t, theme_tip);
     if theme_resp.clicked() {
@@ -1177,40 +1419,30 @@ fn render_header(
     }
 
     let pin_tip = if state.pinned {
-        tr(ui_lang, "取消置顶", "Unpin window")
+        "Unpin window"
     } else {
-        tr(ui_lang, "置顶窗口", "Pin window on top")
+        "Pin window on top"
     };
     let pin_resp = header_icon_button(&mut header_ui, HeaderIcon::Pin, state.pinned, t, pin_tip);
     if pin_resp.clicked() {
         state.pinned = !state.pinned;
     }
 
-    let settings_resp = header_icon_button(
-        &mut header_ui,
-        HeaderIcon::Settings,
-        false,
-        t,
-        tr(ui_lang, "设置", "Settings"),
-    );
+    let settings_resp = header_icon_button(&mut header_ui, HeaderIcon::Settings, false, t, "Settings");
     if settings_resp.clicked() {
         actions.push(PopoverAction::RequestSettings);
     }
 
-    let close_resp = header_icon_button(
-        &mut header_ui,
-        HeaderIcon::Close,
-        false,
-        t,
-        tr(ui_lang, "关闭 (Esc)", "Close (Esc)"),
-    );
+    let close_resp = header_icon_button(&mut header_ui, HeaderIcon::Close, false, t, "Close (Esc)");
     if close_resp.clicked() {
         actions.push(PopoverAction::Close);
     }
 
-    let over_button = [&pill_resp, &shot_resp, &theme_resp, &pin_resp, &settings_resp, &close_resp]
-        .iter()
-        .any(|r| r.hovered() || r.is_pointer_button_down_on() || r.clicked());
+    let over_button = pill_over
+        || live_over
+        || [&shot_resp, &theme_resp, &pin_resp, &settings_resp, &close_resp]
+            .iter()
+            .any(|r| r.hovered() || r.is_pointer_button_down_on() || r.clicked());
     if !over_button {
         if header_bg_resp.hovered() && !on_top_resize_edge {
             ui.ctx().set_cursor_icon(CursorIcon::Grab);
@@ -1223,6 +1455,83 @@ fn render_header(
     if wants_drag {
         actions.push(PopoverAction::StartDrag);
     }
+}
+
+fn render_live_header_pill(
+    ctx: &Context,
+    ui: &mut Ui,
+    panel_active: bool,
+    runtime_state: LiveSpeechRuntimeState,
+    t: &ThemeTokens,
+) -> egui::Response {
+    let is_listening = runtime_state == LiveSpeechRuntimeState::Listening;
+    let is_busy = matches!(
+        runtime_state,
+        LiveSpeechRuntimeState::Downloading | LiveSpeechRuntimeState::LoadingModel
+    );
+    let label = "Live";
+    let font = FontId::proportional(11.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), t.ink_secondary);
+    let dot_space = 11.0;
+    let size = Vec2::new(galley.size().x + 15.0 + dot_space, 23.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+
+    let (bg, border, fg, dot_col) = if is_listening {
+        (t.accent_jade_soft, t.accent_jade, t.accent_jade, t.accent_jade)
+    } else if panel_active || is_busy {
+        (
+            t.accent_cobalt_soft,
+            t.cobalt_border,
+            t.accent_cobalt,
+            t.accent_cobalt,
+        )
+    } else if resp.hovered() {
+        (t.surface_hover, t.ink_muted, t.ink_primary, t.accent_jade)
+    } else {
+        (t.canvas, t.border, t.ink_secondary, t.ink_muted)
+    };
+
+    ui.painter().rect_filled(rect, Rounding::same(7.0), bg);
+    ui.painter()
+        .rect_stroke(rect, Rounding::same(7.0), Stroke::new(1.0_f32, border));
+
+    let dot_center = Pos2::new(rect.left() + 8.5, rect.center().y);
+    if is_listening {
+        let time = ctx.input(|i| i.time);
+        let pulse = (((time * 4.2).sin() * 0.5) + 0.5) as f32;
+        ctx.request_repaint_after(Duration::from_millis(80));
+        let ring = Color32::from_rgba_unmultiplied(
+            dot_col.r(),
+            dot_col.g(),
+            dot_col.b(),
+            (40.0 + pulse * 80.0).round() as u8,
+        );
+        ui.painter().circle_filled(dot_center, 4.3 + pulse * 1.1, ring);
+        ui.painter().circle_filled(dot_center, 2.7, dot_col);
+    } else if panel_active || is_busy {
+        ui.painter().circle_filled(dot_center, 2.7, dot_col);
+    } else {
+        ui.painter()
+            .circle_stroke(dot_center, 2.5, Stroke::new(1.2_f32, dot_col));
+    }
+
+    ui.painter().text(
+        Pos2::new(rect.left() + 7.5 + dot_space, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        font,
+        fg,
+    );
+
+    let tip = if panel_active {
+        "Switch back to text & dictionary translator (Ctrl+Alt+L)"
+    } else {
+        "Open Live English Speech Transcription & Auto-Translation (Ctrl+Alt+L)"
+    };
+    resp.on_hover_text(tip)
 }
 
 fn render_lang_pill(
@@ -1399,13 +1708,11 @@ fn paint_header_icon(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_source_band(
     ctx: &Context,
     ui: &mut Ui,
     state: &mut PopoverState,
     theme: ThemeMode,
-    ui_lang: UiLanguage,
     base_px: f32,
     source_box_max_h: f32,
     auto_translate_screenshot: bool,
@@ -1474,13 +1781,9 @@ fn render_source_band(
                                     .id(input_id)
                                     .frame(false)
                                     .hint_text(
-                                        RichText::new(tr(
-                                            ui_lang,
-                                            "输入或粘贴需要翻译的文本…",
-                                            "Type or paste text to translate…",
-                                        ))
-                                        .color(t.ink_muted)
-                                        .size(base_px),
+                                        RichText::new("Type or paste text to translate…")
+                                            .color(t.ink_muted)
+                                            .size(base_px),
                                     )
                                     .font(FontId::proportional(base_px))
                                     .text_color(t.ink_primary)
@@ -1510,12 +1813,16 @@ fn render_source_band(
             // Compact action bar: Auto Shot toggle + char count on left, Copy / Clear / Translate on right
             let char_count = state.query_text.trim().chars().count();
             ui.horizontal(|ui| {
-                if auto_shot_toggle_pill(ui, auto_translate_screenshot, ui_lang, t).clicked() {
+                if auto_shot_toggle_pill(ui, auto_translate_screenshot, t).clicked() {
                     actions.push(PopoverAction::ToggleAutoScreenshot);
                 }
 
                 if char_count > 0 {
-                    let count_text = char_count_label(char_count, ui_lang);
+                    let count_text = if char_count == 1 {
+                        "1 char".to_owned()
+                    } else {
+                        format!("{char_count} chars")
+                    };
                     ui.label(
                         RichText::new(count_text)
                             .font(FontId::monospace(10.5))
@@ -1526,8 +1833,8 @@ fn render_source_band(
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
 
-                    if translate_primary_pill(ui, char_count > 0, theme, ui_lang, t)
-                        .on_hover_text(tr(ui_lang, "翻译 (Enter)", "Translate (Enter)"))
+                    if translate_primary_pill(ui, char_count > 0, theme, t)
+                        .on_hover_text("Translate (Enter)")
                         .clicked()
                     {
                         let trimmed = state.query_text.trim().to_owned();
@@ -1540,8 +1847,8 @@ fn render_source_band(
                         }
                     }
 
-                    if subtle_action_button(ui, tr(ui_lang, "清空", "Clear"), false, t)
-                        .on_hover_text(tr(ui_lang, "清空输入", "Clear input"))
+                    if subtle_action_button(ui, "Clear", false, t)
+                        .on_hover_text("Clear input")
                         .clicked()
                     {
                         state.query_text.clear();
@@ -1549,13 +1856,9 @@ fn render_source_band(
                     }
 
                     let copied = state.is_copied("source");
-                    let copy_label = if copied {
-                        tr(ui_lang, "已复制 ✓", "Copied ✓")
-                    } else {
-                        tr(ui_lang, "复制", "Copy")
-                    };
+                    let copy_label = if copied { "Copied ✓" } else { "Copy" };
                     if subtle_action_button(ui, copy_label, copied, t)
-                        .on_hover_text(tr(ui_lang, "复制原文", "Copy source text"))
+                        .on_hover_text("Copy source text")
                         .clicked()
                     {
                         let trimmed = state.query_text.trim().to_owned();
@@ -1575,10 +1878,9 @@ fn translate_primary_pill(
     ui: &mut Ui,
     enabled: bool,
     theme: ThemeMode,
-    ui_lang: UiLanguage,
     t: &ThemeTokens,
 ) -> egui::Response {
-    let label = tr(ui_lang, "翻译", "Translate");
+    let label = "Translate";
     let font = FontId::proportional(11.5);
     let active_fg = match theme {
         ThemeMode::Light => Color32::WHITE,
@@ -1623,13 +1925,8 @@ fn translate_primary_pill(
     resp
 }
 
-fn auto_shot_toggle_pill(
-    ui: &mut Ui,
-    enabled: bool,
-    ui_lang: UiLanguage,
-    t: &ThemeTokens,
-) -> egui::Response {
-    let label = tr(ui_lang, "自动识图", "Auto Shot");
+fn auto_shot_toggle_pill(ui: &mut Ui, enabled: bool, t: &ThemeTokens) -> egui::Response {
+    let label = "Auto Shot";
     let font = FontId::proportional(11.0);
     let galley = ui
         .painter()
@@ -1676,17 +1973,9 @@ fn auto_shot_toggle_pill(
     );
 
     let tip = if enabled {
-        tr(
-            ui_lang,
-            "自动翻译剪贴板截图：已开启\n复制截图到剪贴板后自动 OCR 识别并翻译（也支持 Ctrl+Alt+D）。点击关闭。",
-            "Auto-translate clipboard screenshots: ON\nAutomatically OCR & translate clipboard screenshots (and on Ctrl+Alt+D). Click to turn off.",
-        )
+        "Auto-translate clipboard screenshots: ON\nAutomatically OCR & translate clipboard screenshots (and on Ctrl+Alt+D). Click to turn off."
     } else {
-        tr(
-            ui_lang,
-            "自动翻译剪贴板截图：已关闭\n不会自动翻译剪贴板中的截图。点击开启。",
-            "Auto-translate clipboard screenshots: OFF\nClipboard screenshots will not be translated automatically. Click to turn on.",
-        )
+        "Auto-translate clipboard screenshots: OFF\nClipboard screenshots will not be translated automatically. Click to turn on."
     };
     resp.on_hover_text(tip)
 }
@@ -1696,10 +1985,11 @@ fn render_deepseek_band(
     ctx: &Context,
     ui: &mut Ui,
     state: &mut PopoverState,
-    ui_lang: UiLanguage,
     base_px: f32,
     min_band_h: f32,
     prev_natural_h: f32,
+    is_natural_host: bool,
+    is_explain_host: bool,
     t: &ThemeTokens,
     actions: &mut Vec<PopoverAction>,
 ) -> f32 {
@@ -1720,9 +2010,9 @@ fn render_deepseek_band(
 
     let meta_text = if state.deepseek_loading {
         if state.deepseek_streaming_text.is_empty() {
-            tr(ui_lang, "思考中…", "thinking…").to_owned()
+            "thinking…".to_owned()
         } else {
-            tr(ui_lang, "输出中…", "streaming…").to_owned()
+            "streaming…".to_owned()
         }
     } else if let Some(res) = &state.deepseek_result {
         if res.elapsed_ms > 0 && !res.model.is_empty() {
@@ -1758,6 +2048,14 @@ fn render_deepseek_band(
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 8.0);
 
                 // Band header (right margin 17px + 7px Copy pill padding => text aligns at right - 24px)
+                let show_meta = !meta_text.is_empty()
+                    && (if is_natural_host && is_explain_host {
+                        ui.available_width() >= 440.0
+                    } else if is_natural_host || is_explain_host {
+                        ui.available_width() >= 370.0
+                    } else {
+                        true
+                    });
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("DeepSeek")
@@ -1765,7 +2063,7 @@ fn render_deepseek_band(
                             .strong()
                             .color(t.ink_primary),
                     );
-                    if !meta_text.is_empty() {
+                    if show_meta {
                         render_meta_pill(
                             ui,
                             &meta_text,
@@ -1776,19 +2074,22 @@ fn render_deepseek_band(
                         );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
                         let copied = state.is_copied("deepseek");
-                        let label = if copied {
-                            tr(ui_lang, "已复制 ✓", "Copied ✓")
-                        } else {
-                            tr(ui_lang, "复制", "Copy")
-                        };
+                        let label = if copied { "Copied ✓" } else { "Copy" };
                         if subtle_action_button(ui, label, copied, t)
-                            .on_hover_text(tr(ui_lang, "复制 DeepSeek 译文", "Copy DeepSeek translation"))
+                            .on_hover_text("Copy DeepSeek translation")
                             .clicked()
                             && !copy_payload.is_empty()
                         {
                             state.mark_copied("deepseek");
                             actions.push(PopoverAction::CopyText(copy_payload.clone()));
+                        }
+                        if is_natural_host {
+                            render_natural_trigger_button(ui, state, t, actions);
+                        }
+                        if is_explain_host {
+                            render_explain_trigger_button(ui, state, t, actions);
                         }
                     });
                 });
@@ -1811,7 +2112,7 @@ fn render_deepseek_band(
                                     ui.spacing_mut().item_spacing.x = 8.0;
                                     paint_pulsing_dots(ctx, ui, t.accent_cobalt);
                                     ui.label(
-                                        RichText::new(tr(ui_lang, "正在翻译…", "Translating…"))
+                                        RichText::new("Translating…")
                                             .size(status_px)
                                             .color(t.ink_muted),
                                     );
@@ -1867,25 +2168,24 @@ fn render_deepseek_band(
                                 ui.add(Label::new(job).wrap().selectable(true));
                             } else {
                                 ui.label(
-                                    RichText::new(tr(
-                                        ui_lang,
-                                        "未返回翻译结果。",
-                                        "No translation returned.",
-                                    ))
-                                    .size(status_px)
-                                    .color(t.ink_muted),
+                                    RichText::new("No translation returned.")
+                                        .size(status_px)
+                                        .color(t.ink_muted),
                                 );
                             }
                         } else {
                             ui.label(
-                                RichText::new(tr(
-                                    ui_lang,
-                                    "按 Enter 开始翻译。",
-                                    "Press Enter to translate.",
-                                ))
-                                .size(status_px)
-                                .color(t.ink_muted),
+                                RichText::new("Press Enter to translate.")
+                                    .size(status_px)
+                                    .color(t.ink_muted),
                             );
+                        }
+
+                        if is_natural_host && (state.natural_expanded || state.natural_loading) {
+                            render_natural_english_section(ctx, ui, state, base_px, t, actions);
+                        }
+                        if is_explain_host && (state.explain_expanded || state.explain_loading) {
+                            render_explain_sentence_section(ctx, ui, state, base_px, t, actions);
                         }
                     });
             });
@@ -1913,10 +2213,11 @@ fn render_youdao_band(
     ctx: &Context,
     ui: &mut Ui,
     state: &mut PopoverState,
-    ui_lang: UiLanguage,
     base_px: f32,
     min_band_h: f32,
     prev_natural_h: f32,
+    is_natural_host: bool,
+    is_explain_host: bool,
     t: &ThemeTokens,
     actions: &mut Vec<PopoverAction>,
 ) -> f32 {
@@ -1936,7 +2237,7 @@ fn render_youdao_band(
         .unwrap_or_default();
 
     let meta_text = if state.youdao_loading {
-        tr(ui_lang, "查询中…", "looking up…").to_owned()
+        "looking up…".to_owned()
     } else if let Some(res) = &state.youdao_result {
         if res.elapsed_ms > 0 {
             format!("{} ms", res.elapsed_ms)
@@ -1969,14 +2270,22 @@ fn render_youdao_band(
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 8.0);
 
                 // Band header (right margin 17px + 7px Copy pill padding => text aligns at right - 24px)
+                let show_meta = !meta_text.is_empty()
+                    && (if is_natural_host && is_explain_host {
+                        ui.available_width() >= 440.0
+                    } else if is_natural_host || is_explain_host {
+                        ui.available_width() >= 370.0
+                    } else {
+                        true
+                    });
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(service_display_name(TranslationService::Youdao, ui_lang))
+                        RichText::new("Youdao Dictionary")
                             .size(12.5)
                             .strong()
                             .color(t.ink_primary),
                     );
-                    if !meta_text.is_empty() {
+                    if show_meta {
                         render_meta_pill(
                             ui,
                             &meta_text,
@@ -1987,19 +2296,22 @@ fn render_youdao_band(
                         );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
                         let copied = state.is_copied("youdao");
-                        let label = if copied {
-                            tr(ui_lang, "已复制 ✓", "Copied ✓")
-                        } else {
-                            tr(ui_lang, "复制", "Copy")
-                        };
+                        let label = if copied { "Copied ✓" } else { "Copy" };
                         if subtle_action_button(ui, label, copied, t)
-                            .on_hover_text(tr(ui_lang, "复制词典结果", "Copy dictionary result"))
+                            .on_hover_text("Copy dictionary result")
                             .clicked()
                             && !copy_payload.is_empty()
                         {
                             state.mark_copied("youdao");
                             actions.push(PopoverAction::CopyText(copy_payload.clone()));
+                        }
+                        if is_natural_host {
+                            render_natural_trigger_button(ui, state, t, actions);
+                        }
+                        if is_explain_host {
+                            render_explain_trigger_button(ui, state, t, actions);
                         }
                     });
                 });
@@ -2021,33 +2333,43 @@ fn render_youdao_band(
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 paint_pulsing_dots(ctx, ui, t.accent_jade);
                                 ui.label(
-                                    RichText::new(tr(
-                                        ui_lang,
-                                        "正在查询词典…",
-                                        "Looking up dictionary…",
-                                    ))
-                                    .size(status_px)
-                                    .color(t.ink_muted),
+                                    RichText::new("Looking up dictionary…")
+                                        .size(status_px)
+                                        .color(t.ink_muted),
                                 );
                             });
+                            if is_natural_host && (state.natural_expanded || state.natural_loading) {
+                                render_natural_english_section(ctx, ui, state, base_px, t, actions);
+                            }
+                            if is_explain_host && (state.explain_expanded || state.explain_loading) {
+                                render_explain_sentence_section(ctx, ui, state, base_px, t, actions);
+                            }
                             return;
                         }
 
                         let Some(res) = state.youdao_result.clone() else {
                             ui.label(
-                                RichText::new(tr(
-                                    ui_lang,
-                                    "词典释义将显示在这里。",
-                                    "Dictionary lookup appears here.",
-                                ))
-                                .size(status_px)
-                                .color(t.ink_muted),
+                                RichText::new("Dictionary lookup appears here.")
+                                    .size(status_px)
+                                    .color(t.ink_muted),
                             );
+                            if is_natural_host && (state.natural_expanded || state.natural_loading) {
+                                render_natural_english_section(ctx, ui, state, base_px, t, actions);
+                            }
+                            if is_explain_host && (state.explain_expanded || state.explain_loading) {
+                                render_explain_sentence_section(ctx, ui, state, base_px, t, actions);
+                            }
                             return;
                         };
 
                         if let Some(err) = &res.error {
                             render_error_callout(ui, err, status_px, t);
+                            if is_natural_host && (state.natural_expanded || state.natural_loading) {
+                                render_natural_english_section(ctx, ui, state, base_px, t, actions);
+                            }
+                            if is_explain_host && (state.explain_expanded || state.explain_loading) {
+                                render_explain_sentence_section(ctx, ui, state, base_px, t, actions);
+                            }
                             return;
                         }
 
@@ -2082,7 +2404,7 @@ fn render_youdao_band(
                             !res.us_audio_url.is_empty(),
                             t,
                         )
-                        .on_hover_text(tr(ui_lang, "播放美式发音", "Play US pronunciation"))
+                        .on_hover_text("Play US pronunciation")
                         .clicked()
                             && !res.us_audio_url.is_empty()
                         {
@@ -2097,7 +2419,7 @@ fn render_youdao_band(
                             !res.uk_audio_url.is_empty(),
                             t,
                         )
-                        .on_hover_text(tr(ui_lang, "播放英式发音", "Play UK pronunciation"))
+                        .on_hover_text("Play UK pronunciation")
                         .clicked()
                             && !res.uk_audio_url.is_empty()
                         {
@@ -2231,12 +2553,7 @@ fn render_youdao_band(
                         .rounding(Rounding::same(4.0))
                         .inner_margin(Margin::symmetric(5.0, 1.0))
                         .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(tr(ui_lang, "网络", "Web"))
-                                    .size(10.5)
-                                    .strong()
-                                    .color(t.ink_muted),
-                            );
+                            ui.label(RichText::new("Web").size(10.5).strong().color(t.ink_muted));
                         });
                     let job = build_readable_job(
                         &preview.join(" · "),
@@ -2253,7 +2570,7 @@ fn render_youdao_band(
             // 8. Collapsible Bilingual Examples with subtle Jade left quote bar
             if !res.examples.is_empty() {
                 let count = res.examples.len();
-                let toggle_label = examples_toggle_label(count, ui_lang);
+                let toggle_label = format!("Bilingual examples ({count})");
                 if render_examples_toggle(ui, &toggle_label, state.examples_expanded, t).clicked() {
                     state.examples_expanded = !state.examples_expanded;
                 }
@@ -2306,14 +2623,17 @@ fn render_youdao_band(
 
             if !rendered_anything {
                 ui.label(
-                    RichText::new(tr(
-                        ui_lang,
-                        "未找到词典释义。",
-                        "No dictionary entry found.",
-                    ))
-                    .size(status_px)
-                    .color(t.ink_muted),
+                    RichText::new("No dictionary entry found.")
+                        .size(status_px)
+                        .color(t.ink_muted),
                 );
+            }
+
+            if is_natural_host && (state.natural_expanded || state.natural_loading) {
+                render_natural_english_section(ctx, ui, state, base_px, t, actions);
+            }
+            if is_explain_host && (state.explain_expanded || state.explain_loading) {
+                render_explain_sentence_section(ctx, ui, state, base_px, t, actions);
             }
                     });
             });
@@ -2342,10 +2662,11 @@ fn render_free_service_band(
     ui: &mut Ui,
     state: &mut PopoverState,
     service: FreeServiceKind,
-    ui_lang: UiLanguage,
     base_px: f32,
     min_band_h: f32,
     prev_natural_h: f32,
+    is_natural_host: bool,
+    is_explain_host: bool,
     t: &ThemeTokens,
     actions: &mut Vec<PopoverAction>,
 ) -> f32 {
@@ -2370,17 +2691,16 @@ fn render_free_service_band(
         .map(|r| r.translation.clone())
         .unwrap_or_default();
 
-    let free_tag = tr(ui_lang, "免费", "Free");
     let meta_text = if loading {
-        tr(ui_lang, "翻译中…", "translating…").to_owned()
+        "translating…".to_owned()
     } else if let Some(res) = &result {
         if res.elapsed_ms > 0 {
-            format!("{free_tag} · {} ms", res.elapsed_ms)
+            format!("Free · {} ms", res.elapsed_ms)
         } else {
-            free_tag.to_owned()
+            "Free".to_owned()
         }
     } else {
-        free_tag.to_owned()
+        "Free".to_owned()
     };
 
     let top_extra = if prev_natural_h > 0.0 && min_band_h > prev_natural_h {
@@ -2390,7 +2710,6 @@ fn render_free_service_band(
     };
 
     let copy_key = service.id();
-    let svc_name = free_service_display_name(service, ui_lang);
     let band_resp = Frame::none()
         .inner_margin(Margin {
             left: 24.0,
@@ -2407,34 +2726,41 @@ fn render_free_service_band(
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 8.0);
 
                 // Band header
+                let show_meta = !meta_text.is_empty()
+                    && (if is_natural_host && is_explain_host {
+                        ui.available_width() >= 440.0
+                    } else if is_natural_host || is_explain_host {
+                        ui.available_width() >= 370.0
+                    } else {
+                        true
+                    });
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(svc_name)
+                        RichText::new(service.display_name())
                             .size(12.5)
                             .strong()
                             .color(t.ink_primary),
                     );
-                    if !meta_text.is_empty() {
+                    if show_meta {
                         render_meta_pill(ui, &meta_text, loading, accent, accent_soft, t);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
                         let copied = state.is_copied(copy_key);
-                        let label = if copied {
-                            tr(ui_lang, "已复制 ✓", "Copied ✓")
-                        } else {
-                            tr(ui_lang, "复制", "Copy")
-                        };
-                        let copy_tip = match ui_lang {
-                            UiLanguage::Zh => format!("复制{svc_name}译文"),
-                            UiLanguage::En => format!("Copy {svc_name} translation"),
-                        };
+                        let label = if copied { "Copied ✓" } else { "Copy" };
                         if subtle_action_button(ui, label, copied, t)
-                            .on_hover_text(copy_tip)
+                            .on_hover_text(format!("Copy {} translation", service.display_name()))
                             .clicked()
                             && !copy_payload.is_empty()
                         {
                             state.mark_copied(copy_key);
                             actions.push(PopoverAction::CopyText(copy_payload.clone()));
+                        }
+                        if is_natural_host {
+                            render_natural_trigger_button(ui, state, t, actions);
+                        }
+                        if is_explain_host {
+                            render_explain_trigger_button(ui, state, t, actions);
                         }
                     });
                 });
@@ -2456,7 +2782,7 @@ fn render_free_service_band(
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 paint_pulsing_dots(ctx, ui, accent);
                                 ui.label(
-                                    RichText::new(tr(ui_lang, "正在翻译…", "Translating…"))
+                                    RichText::new("Translating…")
                                         .size(status_px)
                                         .color(t.ink_muted),
                                 );
@@ -2475,25 +2801,24 @@ fn render_free_service_band(
                                 ui.add(Label::new(job).wrap().selectable(true));
                             } else {
                                 ui.label(
-                                    RichText::new(tr(
-                                        ui_lang,
-                                        "未返回翻译结果。",
-                                        "No translation returned.",
-                                    ))
-                                    .size(status_px)
-                                    .color(t.ink_muted),
+                                    RichText::new("No translation returned.")
+                                        .size(status_px)
+                                        .color(t.ink_muted),
                                 );
                             }
                         } else {
                             ui.label(
-                                RichText::new(tr(
-                                    ui_lang,
-                                    "按 Enter 开始翻译。",
-                                    "Press Enter to translate.",
-                                ))
-                                .size(status_px)
-                                .color(t.ink_muted),
+                                RichText::new("Press Enter to translate.")
+                                    .size(status_px)
+                                    .color(t.ink_muted),
                             );
+                        }
+
+                        if is_natural_host && (state.natural_expanded || state.natural_loading) {
+                            render_natural_english_section(ctx, ui, state, base_px, t, actions);
+                        }
+                        if is_explain_host && (state.explain_expanded || state.explain_loading) {
+                            render_explain_sentence_section(ctx, ui, state, base_px, t, actions);
                         }
                     });
             });
@@ -2509,6 +2834,616 @@ fn render_free_service_band(
     let (natural_h, content_rect) = band_resp.inner;
     paint_left_accent_bar(ui, band_resp.response.rect.left(), content_rect, accent);
     natural_h
+}
+
+fn trigger_or_toggle_natural_english(
+    state: &mut PopoverState,
+    actions: &mut Vec<PopoverAction>,
+) {
+    if state.natural_loading {
+        return;
+    }
+    let current_query = state.translated_query.trim();
+    if current_query.is_empty() {
+        return;
+    }
+
+    let has_matching_valid_result = state.natural_result.as_ref().is_some_and(|r| {
+        r.error.is_none()
+            && (!r.variants.is_empty() || !r.raw_text.is_empty())
+            && r.query == current_query
+    });
+
+    if state.natural_expanded {
+        state.natural_expanded = false;
+    } else {
+        state.natural_expanded = true;
+        if !has_matching_valid_result {
+            actions.push(PopoverAction::RequestNaturalEnglish);
+        }
+    }
+}
+
+fn render_natural_trigger_button(
+    ui: &mut Ui,
+    state: &mut PopoverState,
+    t: &ThemeTokens,
+    actions: &mut Vec<PopoverAction>,
+) {
+    let active = state.natural_expanded || state.natural_loading;
+    let label = if state.natural_loading {
+        "Natural EN…"
+    } else {
+        "Natural EN"
+    };
+    let font = FontId::proportional(11.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), t.accent_cobalt);
+    let size = Vec2::new(galley.size().x + 14.0, 22.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+
+    let (bg, border, fg) = if active {
+        if resp.is_pointer_button_down_on() {
+            (t.surface_pressed, t.accent_cobalt, t.accent_cobalt)
+        } else if resp.hovered() {
+            (t.accent_cobalt_soft, t.accent_cobalt, t.accent_cobalt)
+        } else {
+            (t.accent_cobalt_soft, t.cobalt_border, t.accent_cobalt)
+        }
+    } else if resp.is_pointer_button_down_on() {
+        (t.surface_pressed, t.accent_cobalt, t.accent_cobalt)
+    } else if resp.hovered() {
+        (t.accent_cobalt_soft, t.cobalt_border, t.accent_cobalt)
+    } else {
+        (t.canvas, t.border, t.ink_secondary)
+    };
+
+    ui.painter().rect_filled(rect, Rounding::same(6.0), bg);
+    ui.painter()
+        .rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0_f32, border));
+    ui.painter()
+        .text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
+
+    let tip = if state.natural_loading {
+        "Generating natural English versions…"
+    } else if state.natural_expanded {
+        "Hide natural English versions"
+    } else {
+        "Show natural English versions (Casual / Natural / Professional)"
+    };
+    if resp.on_hover_text(tip).clicked() {
+        trigger_or_toggle_natural_english(state, actions);
+    }
+}
+
+fn natural_style_palette(style: &str, t: &ThemeTokens) -> (Color32, Color32, Color32) {
+    match style.to_ascii_lowercase().as_str() {
+        "casual" => (t.accent_jade, t.accent_jade_soft, t.jade_border),
+        "natural" => (t.accent_cobalt, t.accent_cobalt_soft, t.cobalt_border),
+        "professional" => (
+            t.accent_mymemory,
+            t.accent_mymemory_soft,
+            t.mymemory_border,
+        ),
+        _ => (t.accent_google, t.accent_google_soft, t.google_border),
+    }
+}
+
+fn render_natural_style_pill(ui: &mut Ui, style: &str, t: &ThemeTokens) {
+    let (fg, bg, border) = natural_style_palette(style, t);
+    Frame::none()
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, border))
+        .rounding(Rounding::same(4.5))
+        .inner_margin(Margin::symmetric(6.5, 1.5))
+        .show(ui, |ui| {
+            ui.label(RichText::new(style).size(10.5).strong().color(fg));
+        });
+}
+
+fn natural_variant_copy_key(idx: usize, style: &str) -> String {
+    format!("natural_{idx}_{}", style.to_ascii_lowercase())
+}
+
+fn render_natural_variant_row(
+    ui: &mut Ui,
+    variant: &NaturalEnglishVariant,
+    text_px: f32,
+    streaming_cursor: Option<Color32>,
+    copied: bool,
+    t: &ThemeTokens,
+) -> bool {
+    let mut copy_clicked = false;
+    Frame::none()
+        .fill(t.canvas)
+        .stroke(Stroke::new(1.0_f32, t.border_subtle))
+        .rounding(Rounding::same(7.0))
+        .inner_margin(Margin::symmetric(9.0, 6.5))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                render_natural_style_pill(ui, &variant.style, t);
+
+                let can_copy = streaming_cursor.is_none() && !variant.text.trim().is_empty();
+                let copy_slot_w = if can_copy {
+                    let copied_w = ui
+                        .painter()
+                        .layout_no_wrap(
+                            "Copied ✓".to_owned(),
+                            FontId::proportional(11.5),
+                            t.accent_jade,
+                        )
+                        .size()
+                        .x
+                        + 14.0;
+                    copied_w.max(58.0)
+                } else {
+                    0.0
+                };
+                let reserved_right = if can_copy { copy_slot_w + 8.0 } else { 0.0 };
+                let text_w = (ui.available_width() - reserved_right).max(80.0);
+
+                let mut job = LayoutJob::default();
+                job.wrap.max_width = text_w;
+                job.append(
+                    &variant.text,
+                    0.0,
+                    TextFormat {
+                        font_id: FontId::proportional(text_px),
+                        color: t.ink_primary,
+                        line_height: Some(text_px * 1.44),
+                        ..Default::default()
+                    },
+                );
+                if let Some(cursor_color) = streaming_cursor {
+                    job.append(
+                        " ▍",
+                        0.0,
+                        TextFormat {
+                            font_id: FontId::proportional(text_px),
+                            color: cursor_color,
+                            line_height: Some(text_px * 1.44),
+                            ..Default::default()
+                        },
+                    );
+                }
+                ui.allocate_ui_with_layout(
+                    Vec2::new(text_w, 0.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.set_width(text_w);
+                        ui.add(Label::new(job).wrap().selectable(true));
+                    },
+                );
+
+                if can_copy {
+                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                        let label = if copied { "Copied ✓" } else { "Copy" };
+                        let btn = subtle_action_button(ui, label, copied, t)
+                            .on_hover_text(format!("Copy {} version", variant.style));
+                        #[cfg(test)]
+                        {
+                            ui.ctx().memory_mut(|m| {
+                                m.data.insert_temp(
+                                    egui::Id::new(("nat_copy_rect", &variant.style)),
+                                    btn.rect,
+                                );
+                            });
+                        }
+                        if btn.clicked() {
+                            copy_clicked = true;
+                        }
+                    });
+                }
+            });
+        });
+    copy_clicked
+}
+
+fn render_natural_english_section(
+    ctx: &Context,
+    ui: &mut Ui,
+    state: &mut PopoverState,
+    base_px: f32,
+    t: &ThemeTokens,
+    actions: &mut Vec<PopoverAction>,
+) {
+    let text_px = base_px;
+    let status_px = (base_px - 1.0).max(11.0);
+
+    ui.add_space(4.0);
+    paint_hairline(ui, t.border_subtle);
+    ui.add_space(6.0);
+
+    let meta_text = if state.natural_loading {
+        if state.natural_streaming_text.is_empty() {
+            "thinking…".to_owned()
+        } else {
+            "streaming…".to_owned()
+        }
+    } else if let Some(res) = &state.natural_result {
+        if res.elapsed_ms > 0 && !res.model.is_empty() {
+            format!("{} · {} ms", res.model, res.elapsed_ms)
+        } else if res.elapsed_ms > 0 {
+            format!("{} ms", res.elapsed_ms)
+        } else {
+            res.model.clone()
+        }
+    } else {
+        String::new()
+    };
+
+    let can_retry = !state.natural_loading
+        && state.natural_result.as_ref().is_some_and(|r| {
+            r.error.is_some() || (r.variants.is_empty() && r.raw_text.is_empty())
+        });
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(
+            RichText::new("Natural English")
+                .size(11.5)
+                .strong()
+                .color(t.ink_secondary),
+        );
+        if !meta_text.is_empty() {
+            render_meta_pill(
+                ui,
+                &meta_text,
+                state.natural_loading,
+                t.accent_cobalt,
+                t.accent_cobalt_soft,
+                t,
+            );
+        }
+        if can_retry {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if subtle_action_button(ui, "Retry", false, t)
+                    .on_hover_text("Retry generating natural English versions")
+                    .clicked()
+                {
+                    actions.push(PopoverAction::RequestNaturalEnglish);
+                }
+            });
+        }
+    });
+
+    if state.natural_loading {
+        if state.natural_streaming_text.is_empty() {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                paint_pulsing_dots(ctx, ui, t.accent_cobalt);
+                ui.label(
+                    RichText::new("Generating natural versions…")
+                        .size(status_px)
+                        .color(t.ink_muted),
+                );
+            });
+        } else {
+            let time = ctx.input(|i| i.time);
+            let pulse = (((time * 5.2).sin() * 0.5) + 0.5) as f32;
+            let cursor_alpha = (95.0 + pulse * 160.0).round() as u8;
+            let cursor_color = Color32::from_rgba_unmultiplied(
+                t.accent_cobalt.r(),
+                t.accent_cobalt.g(),
+                t.accent_cobalt.b(),
+                cursor_alpha,
+            );
+            ctx.request_repaint_after(Duration::from_millis(50));
+
+            let partial_variants = parse_natural_english_variants(&state.natural_streaming_text);
+            if !partial_variants.is_empty() {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    let last_idx = partial_variants.len() - 1;
+                    for (idx, variant) in partial_variants.iter().enumerate() {
+                        let cursor = if idx == last_idx {
+                            Some(cursor_color)
+                        } else {
+                            None
+                        };
+                        let copy_key = natural_variant_copy_key(idx, &variant.style);
+                        let copied = state.is_copied(&copy_key);
+                        if render_natural_variant_row(ui, variant, text_px, cursor, copied, t) {
+                            let payload = variant.text.trim().to_owned();
+                            if !payload.is_empty() {
+                                state.mark_copied(&copy_key);
+                                actions.push(PopoverAction::CopyText(payload));
+                            }
+                        }
+                    }
+                });
+            } else {
+                let mut job = LayoutJob::default();
+                job.wrap.max_width = ui.available_width().max(80.0);
+                job.append(
+                    &state.natural_streaming_text,
+                    0.0,
+                    TextFormat {
+                        font_id: FontId::proportional(text_px),
+                        color: t.ink_primary,
+                        line_height: Some(text_px * 1.44),
+                        ..Default::default()
+                    },
+                );
+                job.append(
+                    " ▍",
+                    0.0,
+                    TextFormat {
+                        font_id: FontId::proportional(text_px),
+                        color: cursor_color,
+                        line_height: Some(text_px * 1.44),
+                        ..Default::default()
+                    },
+                );
+                ui.add(Label::new(job).wrap().selectable(true));
+            }
+        }
+    } else if let Some(res) = state.natural_result.clone() {
+        if let Some(err) = &res.error {
+            render_error_callout(ui, err, status_px, t);
+        } else if !res.variants.is_empty() {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                for (idx, variant) in res.variants.iter().enumerate() {
+                    let copy_key = natural_variant_copy_key(idx, &variant.style);
+                    let copied = state.is_copied(&copy_key);
+                    if render_natural_variant_row(ui, variant, text_px, None, copied, t) {
+                        let payload = variant.text.trim().to_owned();
+                        if !payload.is_empty() {
+                            state.mark_copied(&copy_key);
+                            actions.push(PopoverAction::CopyText(payload));
+                        }
+                    }
+                }
+            });
+        } else if !res.raw_text.is_empty() {
+            let job = build_readable_job(
+                &res.raw_text,
+                ui.available_width(),
+                text_px,
+                t.ink_primary,
+                1.44,
+            );
+            ui.add(Label::new(job).wrap().selectable(true));
+        } else {
+            ui.label(
+                RichText::new("No natural versions returned.")
+                    .size(status_px)
+                    .color(t.ink_muted),
+            );
+        }
+    }
+}
+
+fn trigger_or_toggle_explain_sentence(
+    state: &mut PopoverState,
+    actions: &mut Vec<PopoverAction>,
+) {
+    if state.explain_loading {
+        return;
+    }
+    let current_query = state.translated_query.trim();
+    if current_query.is_empty() {
+        return;
+    }
+
+    let has_matching_valid_result = state.explain_error.is_none()
+        && !state.explain_text.is_empty()
+        && state.explain_query == current_query;
+
+    if state.explain_expanded {
+        state.explain_expanded = false;
+    } else {
+        state.explain_expanded = true;
+        if !has_matching_valid_result {
+            actions.push(PopoverAction::RequestExplainSentence);
+        }
+    }
+}
+
+fn render_explain_trigger_button(
+    ui: &mut Ui,
+    state: &mut PopoverState,
+    t: &ThemeTokens,
+    actions: &mut Vec<PopoverAction>,
+) {
+    let active = state.explain_expanded || state.explain_loading;
+    let label = if state.explain_loading {
+        "Explain…"
+    } else {
+        "Explain"
+    };
+    let font = FontId::proportional(11.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), t.accent_jade);
+    let size = Vec2::new(galley.size().x + 14.0, 22.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+
+    let (bg, border, fg) = if active {
+        if resp.is_pointer_button_down_on() {
+            (t.surface_pressed, t.accent_jade, t.accent_jade)
+        } else if resp.hovered() {
+            (t.accent_jade_soft, t.accent_jade, t.accent_jade)
+        } else {
+            (t.accent_jade_soft, t.jade_border, t.accent_jade)
+        }
+    } else if resp.is_pointer_button_down_on() {
+        (t.surface_pressed, t.accent_jade, t.accent_jade)
+    } else if resp.hovered() {
+        (t.accent_jade_soft, t.jade_border, t.accent_jade)
+    } else {
+        (t.canvas, t.border, t.ink_secondary)
+    };
+
+    ui.painter().rect_filled(rect, Rounding::same(6.0), bg);
+    ui.painter()
+        .rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0_f32, border));
+    ui.painter()
+        .text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
+
+    let tip = if state.explain_loading {
+        "DeepSeek is explaining this sentence…"
+    } else if state.explain_expanded {
+        "Hide DeepSeek explanation"
+    } else {
+        "Ask DeepSeek to explain this sentence, idioms, and grammar"
+    };
+    if resp.on_hover_text(tip).clicked() {
+        trigger_or_toggle_explain_sentence(state, actions);
+    }
+}
+
+fn render_explain_sentence_section(
+    ctx: &Context,
+    ui: &mut Ui,
+    state: &mut PopoverState,
+    base_px: f32,
+    t: &ThemeTokens,
+    actions: &mut Vec<PopoverAction>,
+) {
+    let text_px = (base_px - 0.5).max(12.0);
+    let status_px = (base_px - 1.0).max(11.0);
+
+    ui.add_space(4.0);
+    paint_hairline(ui, t.border_subtle);
+    ui.add_space(6.0);
+
+    let meta_text = if state.explain_loading {
+        if state.explain_text.is_empty() {
+            "thinking…".to_owned()
+        } else {
+            "streaming…".to_owned()
+        }
+    } else if state.explain_elapsed_ms > 0 {
+        format!("{} ms", state.explain_elapsed_ms)
+    } else {
+        String::new()
+    };
+
+    let can_retry = !state.explain_loading
+        && (state.explain_error.is_some() || state.explain_text.is_empty());
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(
+            RichText::new("DeepSeek Explain")
+                .size(11.5)
+                .strong()
+                .color(t.accent_jade),
+        );
+        if !meta_text.is_empty() {
+            render_meta_pill(
+                ui,
+                &meta_text,
+                state.explain_loading,
+                t.accent_jade,
+                t.accent_jade_soft,
+                t,
+            );
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if !state.explain_text.is_empty() {
+                let copied = state.is_copied("explain");
+                let copy_lbl = if copied { "Copied ✓" } else { "Copy" };
+                if subtle_action_button(ui, copy_lbl, copied, t)
+                    .on_hover_text("Copy DeepSeek explanation")
+                    .clicked()
+                {
+                    state.mark_copied("explain");
+                    actions.push(PopoverAction::CopyText(state.explain_text.clone()));
+                }
+            }
+            if can_retry {
+                if subtle_action_button(ui, "Retry", false, t)
+                    .on_hover_text("Retry DeepSeek explanation")
+                    .clicked()
+                {
+                    actions.push(PopoverAction::RequestExplainSentence);
+                }
+            }
+        });
+    });
+
+    if state.explain_loading && state.explain_text.is_empty() {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            paint_pulsing_dots(ctx, ui, t.accent_jade);
+            ui.label(
+                RichText::new("Explaining sentence…")
+                    .size(status_px)
+                    .color(t.ink_muted),
+            );
+        });
+    } else if let Some(ref err) = state.explain_error {
+        render_error_callout(ui, err, status_px, t);
+    } else if !state.explain_text.is_empty() {
+        Frame::none()
+            .fill(t.canvas)
+            .stroke(Stroke::new(1.0_f32, t.jade_border))
+            .rounding(Rounding::same(7.0))
+            .inner_margin(Margin::symmetric(10.0, 8.0))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                if state.explain_loading {
+                    let time = ctx.input(|i| i.time);
+                    let pulse = (((time * 5.2).sin() * 0.5) + 0.5) as f32;
+                    let cursor_alpha = (95.0 + pulse * 160.0).round() as u8;
+                    let cursor_color = Color32::from_rgba_unmultiplied(
+                        t.accent_jade.r(),
+                        t.accent_jade.g(),
+                        t.accent_jade.b(),
+                        cursor_alpha,
+                    );
+                    ctx.request_repaint_after(Duration::from_millis(50));
+
+                    let mut job = LayoutJob::default();
+                    job.wrap.max_width = ui.available_width().max(60.0);
+                    job.append(
+                        &state.explain_text,
+                        0.0,
+                        TextFormat {
+                            font_id: FontId::proportional(text_px),
+                            color: t.ink_primary,
+                            line_height: Some(text_px * 1.48),
+                            ..Default::default()
+                        },
+                    );
+                    job.append(
+                        " ▍",
+                        0.0,
+                        TextFormat {
+                            font_id: FontId::proportional(text_px),
+                            color: cursor_color,
+                            line_height: Some(text_px * 1.48),
+                            ..Default::default()
+                        },
+                    );
+                    ui.add(Label::new(job).wrap().selectable(true));
+                } else {
+                    let job = build_readable_job(
+                        &state.explain_text,
+                        ui.available_width(),
+                        text_px,
+                        t.ink_primary,
+                        1.48,
+                    );
+                    ui.add(Label::new(job).wrap().selectable(true));
+                }
+            });
+    } else {
+        ui.label(
+            RichText::new("No explanation returned.")
+                .size(status_px)
+                .color(t.ink_muted),
+        );
+    }
 }
 
 fn build_readable_job(
@@ -3042,6 +3977,7 @@ mod tests {
             ..Default::default()
         };
         // Two frames: frame 1 measures natural heights, frame 2 settles water-filled distribution.
+        let mut live_st = LiveSpeechUiState::default();
         for _ in 0..2 {
             let _ = ctx.run(raw_input.clone(), |ctx| {
                 egui::CentralPanel::default()
@@ -3051,8 +3987,9 @@ mod tests {
                             ctx,
                             ui,
                             &mut st,
+                            &mut live_st,
+                            LivePopoverConfig::default(),
                             ThemeMode::Dark,
-                            UiLanguage::Zh,
                             16,
                             services,
                             false,
@@ -3064,5 +4001,291 @@ mod tests {
         assert!(st.last_youdao_natural_h > 40.0);
         assert!(st.last_free_natural_h[free_idx(FreeServiceKind::Google)] > 40.0);
         assert!(st.last_content_height >= MIN_AUTO_HEIGHT);
+    }
+
+    #[test]
+    fn natural_english_state_toggle_and_render_under_chinese_translation() {
+        let mut st = PopoverState::default();
+        st.set_query(
+            "I very like this movie.",
+            LanguagePair::new(LangCode::En, LangCode::Zh),
+            true,
+        );
+        st.set_deepseek_result(DeepSeekResult {
+            query: st.query_text.clone(),
+            translation: "我非常喜欢这部电影。".to_owned(),
+            model: "deepseek-chat".to_owned(),
+            error: None,
+            elapsed_ms: 320,
+            is_streaming: false,
+        });
+
+        // First click expands and requests Natural English
+        let mut actions = Vec::new();
+        trigger_or_toggle_natural_english(&mut st, &mut actions);
+        assert!(st.natural_expanded);
+        assert_eq!(actions.len(), 1);
+        assert!(matches!(actions[0], PopoverAction::RequestNaturalEnglish));
+
+        // Stream chunks then finalize result
+        st.set_natural_loading();
+        st.append_natural_chunk("Casual: I'm really into this movie.\n");
+        st.set_natural_result(NaturalEnglishResult {
+            query: st.query_text.clone(),
+            variants: vec![
+                NaturalEnglishVariant {
+                    style: "Casual".to_owned(),
+                    text: "I'm really into this movie.".to_owned(),
+                },
+                NaturalEnglishVariant {
+                    style: "Natural".to_owned(),
+                    text: "I really like this movie.".to_owned(),
+                },
+                NaturalEnglishVariant {
+                    style: "Professional".to_owned(),
+                    text: "I thoroughly enjoyed this film.".to_owned(),
+                },
+            ],
+            raw_text: "Casual: I'm really into this movie.".to_owned(),
+            model: "deepseek-chat".to_owned(),
+            error: None,
+            elapsed_ms: 410,
+        });
+
+        // Render with DeepSeek enabled and verify band height grows to include Natural English
+        let ctx = Context::default();
+        let services = EnabledServices {
+            deepseek: true,
+            youdao: false,
+            google: false,
+            bing: false,
+            mymemory: false,
+        };
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(520.0, 640.0))),
+            ..Default::default()
+        };
+        let mut live_st = LiveSpeechUiState::default();
+        for _ in 0..2 {
+            let _ = ctx.run(raw_input.clone(), |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::none())
+                    .show(ctx, |ui| {
+                        let _ = render_popover(
+                            ctx,
+                            ui,
+                            &mut st,
+                            &mut live_st,
+                            LivePopoverConfig::default(),
+                            ThemeMode::Light,
+                            14,
+                            services,
+                            false,
+                        );
+                    });
+            });
+        }
+        let expanded_band_h = st.last_deepseek_natural_h;
+        assert!(expanded_band_h > 140.0);
+
+        // Second click collapses without re-requesting; third click reopens from state without API call
+        actions.clear();
+        trigger_or_toggle_natural_english(&mut st, &mut actions);
+        assert!(!st.natural_expanded);
+        assert!(actions.is_empty());
+
+        for _ in 0..2 {
+            let _ = ctx.run(raw_input.clone(), |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::none())
+                    .show(ctx, |ui| {
+                        let _ = render_popover(
+                            ctx,
+                            ui,
+                            &mut st,
+                            &mut live_st,
+                            LivePopoverConfig::default(),
+                            ThemeMode::Light,
+                            14,
+                            services,
+                            false,
+                        );
+                    });
+            });
+        }
+        assert!(st.last_deepseek_natural_h < expanded_band_h);
+
+        trigger_or_toggle_natural_english(&mut st, &mut actions);
+        assert!(st.natural_expanded);
+        assert!(actions.is_empty());
+
+        // New query resets natural English state cleanly
+        st.set_query(
+            "Hello world",
+            LanguagePair::new(LangCode::En, LangCode::Zh),
+            true,
+        );
+        assert!(!st.natural_expanded);
+        assert!(st.natural_result.is_none());
+
+        // Error state can still be collapsed via toggle, and re-expanding requests again
+        st.set_natural_result(NaturalEnglishResult {
+            query: "Hello world".to_owned(),
+            variants: Vec::new(),
+            raw_text: String::new(),
+            model: "deepseek-chat".to_owned(),
+            error: Some("API key missing".to_owned()),
+            elapsed_ms: 10,
+        });
+        assert!(st.natural_expanded);
+        actions.clear();
+        trigger_or_toggle_natural_english(&mut st, &mut actions);
+        assert!(!st.natural_expanded);
+        assert!(actions.is_empty());
+
+        trigger_or_toggle_natural_english(&mut st, &mut actions);
+        assert!(st.natural_expanded);
+        assert_eq!(actions.len(), 1);
+        assert!(matches!(actions[0], PopoverAction::RequestNaturalEnglish));
+
+        // Cancelling loading resets loading flag cleanly
+        st.set_natural_loading();
+        st.cancel_natural_loading();
+        assert!(!st.natural_loading);
+        assert!(!st.natural_expanded);
+
+        // open_empty clears active_pair and translated_query
+        st.open_empty();
+        assert!(st.active_pair.is_none());
+        assert!(st.translated_query.is_empty());
+    }
+
+    #[test]
+    fn natural_english_variant_rows_expose_independent_copy_buttons() {
+        let mut st = PopoverState::default();
+        st.set_query(
+            "I very like this movie.",
+            LanguagePair::new(LangCode::En, LangCode::Zh),
+            true,
+        );
+        st.set_deepseek_result(DeepSeekResult {
+            query: st.query_text.clone(),
+            translation: "我非常喜欢这部电影。".to_owned(),
+            model: "deepseek-chat".to_owned(),
+            error: None,
+            elapsed_ms: 210,
+            is_streaming: false,
+        });
+        st.set_natural_result(NaturalEnglishResult {
+            query: st.query_text.clone(),
+            variants: vec![
+                NaturalEnglishVariant {
+                    style: "Casual".to_owned(),
+                    text: "I'm really into this movie.".to_owned(),
+                },
+                NaturalEnglishVariant {
+                    style: "Natural".to_owned(),
+                    text: "I really like this movie.".to_owned(),
+                },
+                NaturalEnglishVariant {
+                    style: "Professional".to_owned(),
+                    text: "I thoroughly enjoyed this film.".to_owned(),
+                },
+            ],
+            raw_text: String::new(),
+            model: "deepseek-chat".to_owned(),
+            error: None,
+            elapsed_ms: 350,
+        });
+
+        let ctx = Context::default();
+        let t = tokens(ThemeMode::Dark);
+        let mut copy_centers: Vec<Pos2> = Vec::new();
+
+        // First render pass: collect the clickable Copy button positions for all 3 rows.
+        let base_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(560.0, 420.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(base_input.clone(), |ctx| {
+            egui::CentralPanel::default()
+                .frame(Frame::none())
+                .show(ctx, |ui| {
+                    let mut actions = Vec::new();
+                    render_natural_english_section(ctx, ui, &mut st, 15.0, &t, &mut actions);
+                });
+        });
+
+        // Locate all 3 variant rows and verify each Copy button sits on the right side of its row.
+        let variants = st.natural_result.clone().unwrap().variants;
+        let _ = ctx.run(base_input.clone(), |ctx| {
+            egui::CentralPanel::default()
+                .frame(Frame::none())
+                .show(ctx, |ui| {
+                    for variant in &variants {
+                        let resp = ui.scope(|ui| {
+                            let _ = render_natural_variant_row(ui, variant, 15.0, None, false, &t);
+                        });
+                        let r = resp.response.rect;
+                        let btn_rect: Rect = ctx
+                            .memory(|m| {
+                                m.data.get_temp(egui::Id::new(("nat_copy_rect", &variant.style)))
+                            })
+                            .expect("copy button rect should be recorded");
+                        assert!(btn_rect.left() > r.center().x, "Copy button must sit on the right half");
+                        assert!(btn_rect.right() <= r.right() + 1.0, "Copy button must not overflow row");
+                        copy_centers.push(btn_rect.center());
+                    }
+                });
+        });
+        assert_eq!(copy_centers.len(), 3);
+
+        // Simulate clicking each of the 3 Copy buttons independently and verify copied payload.
+        for (idx, expected) in variants.iter().enumerate() {
+            let pos = copy_centers[idx];
+            let mut down_input = base_input.clone();
+            down_input.events = vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            let mut up_input = base_input.clone();
+            up_input.events = vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+
+            let mut clicked_payload: Option<String> = None;
+            for inp in [down_input, up_input] {
+                let _ = ctx.run(inp, |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::none())
+                        .show(ctx, |ui| {
+                            for (i, variant) in variants.iter().enumerate() {
+                                ui.scope(|ui| {
+                                    let key = natural_variant_copy_key(i, &variant.style);
+                                    let copied = st.is_copied(&key);
+                                    if render_natural_variant_row(ui, variant, 15.0, None, copied, &t) {
+                                        st.mark_copied(&key);
+                                        clicked_payload = Some(variant.text.clone());
+                                    }
+                                });
+                            }
+                        });
+                });
+            }
+            assert_eq!(clicked_payload.as_deref(), Some(expected.text.as_str()));
+            let key = natural_variant_copy_key(idx, &expected.style);
+            assert!(st.is_copied(&key));
+        }
     }
 }

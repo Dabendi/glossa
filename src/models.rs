@@ -26,51 +26,6 @@ impl LangCode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
-pub enum UiLanguage {
-    #[default]
-    Zh,
-    En,
-}
-
-impl UiLanguage {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            UiLanguage::Zh => "zh",
-            UiLanguage::En => "en",
-        }
-    }
-
-    pub fn from_str_lossy(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "en" | "en-us" | "en-gb" | "english" => UiLanguage::En,
-            _ => UiLanguage::Zh,
-        }
-    }
-
-    pub fn toggled(self) -> Self {
-        match self {
-            UiLanguage::Zh => UiLanguage::En,
-            UiLanguage::En => UiLanguage::Zh,
-        }
-    }
-
-    pub fn display_name(self) -> &'static str {
-        match self {
-            UiLanguage::Zh => "简体中文",
-            UiLanguage::En => "English",
-        }
-    }
-
-    pub fn short_badge(self) -> &'static str {
-        match self {
-            UiLanguage::Zh => "中",
-            UiLanguage::En => "EN",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
 pub enum ThemeMode {
     #[default]
     Light,
@@ -263,6 +218,136 @@ impl TranslationService {
     pub fn is_free(self) -> bool {
         !matches!(self, TranslationService::DeepSeek)
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TranslationService::DeepSeek => "deepseek",
+            TranslationService::Youdao => "youdao",
+            TranslationService::Google => "google",
+            TranslationService::Bing => "bing",
+            TranslationService::MyMemory => "mymemory",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "google" => TranslationService::Google,
+            "youdao" => TranslationService::Youdao,
+            "bing" => TranslationService::Bing,
+            "mymemory" => TranslationService::MyMemory,
+            _ => TranslationService::DeepSeek,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveAudioSource {
+    #[default]
+    SystemAudio,
+    Microphone,
+}
+
+impl LiveAudioSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LiveAudioSource::SystemAudio => "system_audio",
+            LiveAudioSource::Microphone => "microphone",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "microphone" | "mic" => LiveAudioSource::Microphone,
+            _ => LiveAudioSource::SystemAudio,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            LiveAudioSource::SystemAudio => "System Audio (YouTube / Desktop)",
+            LiveAudioSource::Microphone => "Microphone",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            LiveAudioSource::SystemAudio => "System Audio",
+            LiveAudioSource::Microphone => "Mic",
+        }
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            LiveAudioSource::SystemAudio => LiveAudioSource::Microphone,
+            LiveAudioSource::Microphone => LiveAudioSource::SystemAudio,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeechEngineKind {
+    #[default]
+    LocalMoonshineTiny,
+    LocalMoonshineBase,
+    CloudOpenAi,
+}
+
+impl SpeechEngineKind {
+    pub const ALL: [SpeechEngineKind; 3] = [
+        SpeechEngineKind::LocalMoonshineTiny,
+        SpeechEngineKind::LocalMoonshineBase,
+        SpeechEngineKind::CloudOpenAi,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SpeechEngineKind::LocalMoonshineTiny => "local_moonshine_tiny",
+            SpeechEngineKind::LocalMoonshineBase => "local_moonshine_base",
+            SpeechEngineKind::CloudOpenAi => "cloud_openai",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "local_moonshine_base" | "moonshine_base" | "base" => {
+                SpeechEngineKind::LocalMoonshineBase
+            }
+            "cloud_openai" | "cloud" | "openai" | "groq" => SpeechEngineKind::CloudOpenAi,
+            _ => SpeechEngineKind::LocalMoonshineTiny,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            SpeechEngineKind::LocalMoonshineTiny => "Local Moonshine Tiny (~108 MB, fastest)",
+            SpeechEngineKind::LocalMoonshineBase => "Local Moonshine Base (~247 MB, higher accuracy)",
+            SpeechEngineKind::CloudOpenAi => "Cloud STT API (Groq / OpenAI)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            SpeechEngineKind::LocalMoonshineTiny => "Moonshine Tiny",
+            SpeechEngineKind::LocalMoonshineBase => "Moonshine Base",
+            SpeechEngineKind::CloudOpenAi => "Cloud STT",
+        }
+    }
+
+    pub fn is_local(self) -> bool {
+        !matches!(self, SpeechEngineKind::CloudOpenAi)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LiveSpeechRuntimeState {
+    #[default]
+    Stopped,
+    Downloading,
+    LoadingModel,
+    Listening,
+    Error,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -282,6 +367,22 @@ pub struct DeepSeekResult {
     pub error: Option<String>,
     pub elapsed_ms: u64,
     pub is_streaming: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NaturalEnglishVariant {
+    pub style: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct NaturalEnglishResult {
+    pub query: String,
+    pub variants: Vec<NaturalEnglishVariant>,
+    pub raw_text: String,
+    pub model: String,
+    pub error: Option<String>,
+    pub elapsed_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -326,7 +427,6 @@ pub struct AppConfig {
     pub hover_dwell_ms: u32,
     pub auto_start: bool,
     pub theme: ThemeMode,
-    pub ui_language: UiLanguage,
     pub enable_deepseek: bool,
     pub enable_youdao: bool,
     pub enable_google: bool,
@@ -336,8 +436,20 @@ pub struct AppConfig {
     pub screenshot_hotkey_display: String,
     pub font_size: u32,
     pub auto_translate_screenshot: bool,
+    pub pin_by_default: bool,
     pub popover_width: u32,
     pub popover_height: u32, // 0 = auto-fit height until user resizes vertically
+    // Live speech transcription & auto-translation (OFF by default: 0 MB RAM / 0% CPU until enabled)
+    pub enable_live_speech: bool,
+    pub live_speech_auto_listen: bool,
+    pub live_speech_source: LiveAudioSource,
+    pub live_speech_engine: SpeechEngineKind,
+    pub live_speech_translator: TranslationService,
+    pub live_speech_subtitle_bar: bool,
+    pub live_speech_hotkey_display: String,
+    pub stt_api_key: String,
+    pub stt_base_url: String,
+    pub stt_model: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -415,18 +527,28 @@ impl Default for AppConfig {
             hover_dwell_ms: 150,
             auto_start: false,
             theme: ThemeMode::Light,
-            ui_language: UiLanguage::Zh,
-            enable_deepseek: false,
+            enable_deepseek: true,
             enable_youdao: true,
-            enable_google: false,
-            enable_bing: true,
+            enable_google: true,
+            enable_bing: false,
             enable_mymemory: false,
             hotkey_display: "Ctrl+Alt+D".to_string(),
             screenshot_hotkey_display: "Ctrl+Alt+S".to_string(),
             font_size: 14,
             auto_translate_screenshot: true,
+            pin_by_default: false,
             popover_width: 436,
             popover_height: 0,
+            enable_live_speech: false,
+            live_speech_auto_listen: true,
+            live_speech_source: LiveAudioSource::SystemAudio,
+            live_speech_engine: SpeechEngineKind::LocalMoonshineTiny,
+            live_speech_translator: TranslationService::DeepSeek,
+            live_speech_subtitle_bar: false,
+            live_speech_hotkey_display: "Ctrl+Alt+L".to_string(),
+            stt_api_key: String::new(),
+            stt_base_url: "https://api.groq.com/openai/v1".to_string(),
+            stt_model: "whisper-large-v3-turbo".to_string(),
         }
     }
 }
@@ -444,12 +566,18 @@ pub enum AppEvent {
         physical_x: i32,
         physical_y: i32,
     },
+    HoverNaturalTriggered {
+        text: String,
+        physical_x: i32,
+        physical_y: i32,
+    },
     HotkeyTriggered {
         text: Option<String>,
         physical_x: i32,
         physical_y: i32,
     },
     ScreenshotHotkeyTriggered,
+    LiveSpeechHotkeyTriggered,
     DismissHoverRequested,
     DismissOutsideClick {
         physical_x: i32,
@@ -469,6 +597,24 @@ pub enum AppEvent {
         request_id: u64,
         result: DeepSeekResult,
     },
+    NaturalEnglishChunk {
+        request_id: u64,
+        chunk: String,
+    },
+    NaturalEnglishDone {
+        request_id: u64,
+        result: NaturalEnglishResult,
+    },
+    ExplainSentenceChunk {
+        request_id: u64,
+        chunk: String,
+    },
+    ExplainSentenceDone {
+        request_id: u64,
+        explanation: String,
+        error: Option<String>,
+        elapsed_ms: u64,
+    },
     YoudaoDone {
         request_id: u64,
         result: YoudaoDictResult,
@@ -478,13 +624,68 @@ pub enum AppEvent {
         service: FreeServiceKind,
         result: SimpleTranslateResult,
     },
+    LiveSpeechDownloadProgress {
+        engine: SpeechEngineKind,
+        downloaded_bytes: u64,
+        total_bytes: u64,
+    },
+    LiveSpeechModelReady {
+        engine: SpeechEngineKind,
+    },
+    LiveSpeechModelDownloadFailed {
+        engine: SpeechEngineKind,
+        error: String,
+    },
+    LiveSpeechStatusChanged {
+        state: LiveSpeechRuntimeState,
+        message: String,
+    },
+    LiveSpeechAudioLevel(f32),
+    LiveSpeechInterim {
+        segment_id: u64,
+        english: String,
+    },
+    LiveSpeechFinal {
+        segment_id: u64,
+        english: String,
+        elapsed_ms: u64,
+    },
+    LiveSpeechInterimTranslationDone {
+        segment_id: u64,
+        english: String,
+        translation: String,
+    },
+    LiveSpeechTranslationChunk {
+        segment_id: u64,
+        chunk: String,
+    },
+    LiveSpeechTranslationDone {
+        segment_id: u64,
+        translation: String,
+        engine_label: String,
+        error: Option<String>,
+        elapsed_ms: u64,
+    },
+    LiveSpeechSegmentIgnored {
+        segment_id: u64,
+    },
+    LiveSpeechExplainChunk {
+        segment_id: u64,
+        chunk: String,
+    },
+    LiveSpeechExplainDone {
+        segment_id: u64,
+        explanation: String,
+        error: Option<String>,
+        elapsed_ms: u64,
+    },
     TrayOpen,
     TrayScreenshot,
+    TrayToggleLiveSpeech,
     TrayToggleHover(bool),
     TrayToggleAutoScreenshot(bool),
     TrayToggleAutostart(bool),
     TrayToggleTheme,
-    TrayToggleUiLanguage,
     TrayOpenSettings,
     TrayQuit,
 }

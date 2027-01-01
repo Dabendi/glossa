@@ -5,8 +5,10 @@ use egui::{
     Pos2, Rect, RichText, Rounding, ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2,
 };
 
-use crate::models::{AppConfig, ThemeMode, TranslationService, UiLanguage};
-use crate::ui::i18n::{service_display_name, theme_display_name, tr};
+use crate::models::{
+    AppConfig, LiveAudioSource, SpeechEngineKind, ThemeMode, TranslationService,
+};
+use crate::speech::model_manager::inspect_local_model;
 use crate::ui::theme::{paint_glossa_mark, tokens, ThemeTokens};
 
 /// Mutable draft state for the Settings sheet.
@@ -16,6 +18,9 @@ pub struct SettingsDialogState {
     pub draft: AppConfig,
     show_ds_key: bool,
     show_yd_secret: bool,
+    show_stt_key: bool,
+    pub model_download_progress: Option<(SpeechEngineKind, u64, u64)>,
+    pub model_status_note: Option<String>,
 }
 
 impl Default for SettingsDialogState {
@@ -32,6 +37,9 @@ impl SettingsDialogState {
             draft: AppConfig::default(),
             show_ds_key: false,
             show_yd_secret: false,
+            show_stt_key: false,
+            model_download_progress: None,
+            model_status_note: None,
         }
     }
 
@@ -50,12 +58,23 @@ impl SettingsDialogState {
         if draft.screenshot_hotkey_display.trim().is_empty() {
             draft.screenshot_hotkey_display = "Ctrl+Alt+S".to_owned();
         }
+        if draft.live_speech_hotkey_display.trim().is_empty() {
+            draft.live_speech_hotkey_display = "Ctrl+Alt+L".to_owned();
+        }
+        if draft.stt_base_url.trim().is_empty() {
+            draft.stt_base_url = "https://api.groq.com/openai/v1".to_owned();
+        }
+        if draft.stt_model.trim().is_empty() {
+            draft.stt_model = "whisper-large-v3-turbo".to_owned();
+        }
         draft.hover_dwell_ms = draft.hover_dwell_ms.clamp(50, 600);
         draft.font_size = draft.font_size.clamp(11, 22);
 
         self.draft = draft;
         self.show_ds_key = false;
         self.show_yd_secret = false;
+        self.show_stt_key = false;
+        self.model_status_note = None;
         self.open = true;
     }
 }
@@ -65,6 +84,8 @@ impl SettingsDialogState {
 pub enum SettingsAction {
     Save(AppConfig),
     Cancel,
+    DownloadLocalModel(SpeechEngineKind),
+    DeleteLocalModel(SpeechEngineKind),
 }
 
 /// Render the Settings sheet (DeepSeek, Youdao Dictionary, Behavior & Appearance, Save/Cancel).
@@ -83,7 +104,6 @@ pub fn render_settings_dialog(
     }
 
     let t = tokens(theme);
-    let lang = state.draft.ui_language;
     let mut action = None;
 
     Frame::none()
@@ -98,14 +118,14 @@ pub fn render_settings_dialog(
                 let (mark_rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
                 paint_glossa_mark(ui.painter(), mark_rect, theme);
                 ui.label(
-                    RichText::new(tr(lang, "设置", "Settings"))
+                    RichText::new("Settings")
                         .size(14.0)
                         .strong()
                         .color(t.ink_primary),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
-                        RichText::new(tr(lang, "翻译与偏好设置", "Translation & Preferences"))
+                        RichText::new("Translation & Preferences")
                             .size(11.0)
                             .color(t.ink_muted),
                     );
@@ -127,13 +147,17 @@ pub fn render_settings_dialog(
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-                            render_behavior_section(ui, state, lang, &t);
+                            render_behavior_section(ui, state, &t);
                             paint_hairline(ui, t.border_subtle);
-                            render_free_services_section(ui, state, lang, &t);
+                            if let Some(live_act) = render_live_speech_section(ui, state, &t) {
+                                action = Some(live_act);
+                            }
                             paint_hairline(ui, t.border_subtle);
-                            render_deepseek_section(ui, state, lang, &t);
+                            render_free_services_section(ui, state, &t);
                             paint_hairline(ui, t.border_subtle);
-                            render_youdao_section(ui, state, lang, &t);
+                            render_deepseek_section(ui, state, &t);
+                            paint_hairline(ui, t.border_subtle);
+                            render_youdao_section(ui, state, &t);
                         });
 
                     if theme == ThemeMode::Dark && t.panel_highlight != Color32::TRANSPARENT {
@@ -155,15 +179,14 @@ pub fn render_settings_dialog(
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
 
-                    if primary_button(ui, tr(lang, "保存更改", "Save changes"), theme, &t).clicked()
-                    {
+                    if primary_button(ui, "Save changes", theme, &t).clicked() {
                         let sanitized = sanitize_draft(&state.draft);
                         state.draft = sanitized.clone();
                         state.open = false;
                         action = Some(SettingsAction::Save(sanitized));
                     }
 
-                    if secondary_button(ui, tr(lang, "取消", "Cancel"), &t).clicked() {
+                    if secondary_button(ui, "Cancel", &t).clicked() {
                         state.open = false;
                         action = Some(SettingsAction::Cancel);
                     }
@@ -195,17 +218,290 @@ fn sanitize_draft(draft: &AppConfig) -> AppConfig {
     };
     cfg.youdao_app_key = cfg.youdao_app_key.trim().to_owned();
     cfg.youdao_app_secret = cfg.youdao_app_secret.trim().to_owned();
+    cfg.stt_api_key = cfg.stt_api_key.trim().to_owned();
+    cfg.stt_base_url = {
+        let s = cfg.stt_base_url.trim();
+        if s.is_empty() {
+            "https://api.groq.com/openai/v1".to_owned()
+        } else {
+            s.to_owned()
+        }
+    };
+    cfg.stt_model = {
+        let s = cfg.stt_model.trim();
+        if s.is_empty() {
+            "whisper-large-v3-turbo".to_owned()
+        } else {
+            s.to_owned()
+        }
+    };
     cfg.hover_dwell_ms = cfg.hover_dwell_ms.clamp(50, 600);
     cfg.font_size = cfg.font_size.clamp(11, 22);
     cfg
 }
 
-fn render_free_services_section(
+fn render_live_speech_section(
     ui: &mut Ui,
     state: &mut SettingsDialogState,
-    lang: UiLanguage,
     t: &ThemeTokens,
-) {
+) -> Option<SettingsAction> {
+    let mut emitted = None;
+    let resp = Frame::none()
+        .inner_margin(Margin {
+            left: 24.0,
+            right: 14.0,
+            top: 12.0,
+            bottom: 12.0,
+        })
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 7.0);
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Live Speech (YouTube / Real-Time Audio)")
+                        .size(13.0)
+                        .strong()
+                        .color(t.ink_primary),
+                );
+                service_kind_badge(
+                    ui,
+                    "Opt-in",
+                    t.accent_jade,
+                    t.accent_jade_soft,
+                    t.jade_border,
+                );
+            });
+
+            ui.checkbox(
+                &mut state.draft.enable_live_speech,
+                "Enable live English speech transcription & auto-translation",
+            );
+
+            ui.label(
+                RichText::new(
+                    "Off by default — uses 0 MB RAM and 0% CPU until enabled. Local speech weights load only while listening and unload immediately when stopped.",
+                )
+                .size(10.5)
+                .color(t.ink_muted),
+            );
+
+            if !state.draft.enable_live_speech {
+                return;
+            }
+
+            ui.checkbox(
+                &mut state.draft.live_speech_auto_listen,
+                "Auto-start listening when opening Glossa",
+            )
+            .on_hover_text(
+                "When enabled, opening Glossa starts capturing YouTube / desktop English audio right away (stopping or closing Glossa unloads the model).",
+            );
+
+            ui.checkbox(
+                &mut state.draft.live_speech_subtitle_bar,
+                "Use compact floating Subtitle Bar layout by default",
+            )
+            .on_hover_text(
+                "Opens a slim horizontal bilingual subtitle overlay you can dock over YouTube instead of the full Glossa popover.",
+            );
+
+            // Audio source selector
+            ui.horizontal(|ui| {
+                field_label(ui, "Audio source", t);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ComboBox::from_id_salt("glossa_settings_live_source")
+                        .width(215.0)
+                        .selected_text(state.draft.live_speech_source.display_name())
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut state.draft.live_speech_source,
+                                LiveAudioSource::SystemAudio,
+                                LiveAudioSource::SystemAudio.display_name(),
+                            );
+                            ui.selectable_value(
+                                &mut state.draft.live_speech_source,
+                                LiveAudioSource::Microphone,
+                                LiveAudioSource::Microphone.display_name(),
+                            );
+                        });
+                });
+            });
+
+            // Live translator engine selector
+            ui.horizontal(|ui| {
+                field_label(ui, "Auto-translator", t);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ComboBox::from_id_salt("glossa_settings_live_translator")
+                        .width(215.0)
+                        .selected_text(state.draft.live_speech_translator.display_name())
+                        .show_ui(ui, |ui| {
+                            for svc in TranslationService::ALL {
+                                ui.selectable_value(
+                                    &mut state.draft.live_speech_translator,
+                                    svc,
+                                    svc.display_name(),
+                                );
+                            }
+                        });
+                });
+            });
+
+            // Speech-to-text ASR backend selector
+            ui.horizontal(|ui| {
+                field_label(ui, "Speech engine", t);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ComboBox::from_id_salt("glossa_settings_live_asr_engine")
+                        .width(215.0)
+                        .selected_text(state.draft.live_speech_engine.display_name())
+                        .show_ui(ui, |ui| {
+                            for eng in SpeechEngineKind::ALL {
+                                ui.selectable_value(
+                                    &mut state.draft.live_speech_engine,
+                                    eng,
+                                    eng.display_name(),
+                                );
+                            }
+                        });
+                });
+            });
+
+            if state.draft.live_speech_engine.is_local() {
+                let eng = state.draft.live_speech_engine;
+                let info = inspect_local_model(eng);
+                let is_ready = info.as_ref().is_some_and(|i| i.is_ready);
+                let size_mb = info
+                    .as_ref()
+                    .map(|i| {
+                        if i.bytes_on_disk > 0 {
+                            (i.bytes_on_disk as f64) / (1024.0 * 1024.0)
+                        } else {
+                            i.approx_size_mb as f64
+                        }
+                    })
+                    .unwrap_or(108.0);
+
+                let downloading_this = state
+                    .model_download_progress
+                    .filter(|(e, _, _)| *e == eng);
+
+                Frame::none()
+                    .fill(t.canvas)
+                    .stroke(Stroke::new(1.0_f32, t.border_subtle))
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(Margin::symmetric(10.0, 8.0))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+
+                        if let Some((_, dl, tot)) = downloading_this {
+                            let pct = if tot > 0 {
+                                ((dl as f64 / tot as f64) * 100.0).clamp(0.0, 100.0)
+                            } else {
+                                0.0
+                            };
+                            ui.label(
+                                RichText::new(format!(
+                                    "Downloading {}… {:.1} / {:.1} MB ({:.0}%)",
+                                    eng.short_label(),
+                                    dl as f64 / (1024.0 * 1024.0),
+                                    tot as f64 / (1024.0 * 1024.0),
+                                    pct
+                                ))
+                                .size(11.0)
+                                .color(t.accent_cobalt),
+                            );
+                        } else {
+                            ui.horizontal(|ui| {
+                                let status = if is_ready {
+                                    format!("Model ready on disk ({:.0} MB)", size_mb)
+                                } else {
+                                    format!("Not downloaded yet (~{:.0} MB one-time)", size_mb)
+                                };
+                                let col = if is_ready { t.accent_jade } else { t.ink_secondary };
+                                ui.label(RichText::new(status).size(11.0).color(col));
+
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if is_ready {
+                                        if secondary_button_sized(
+                                            ui,
+                                            "Delete",
+                                            Vec2::new(64.0, 24.0),
+                                            t,
+                                        )
+                                        .clicked()
+                                        {
+                                            emitted = Some(SettingsAction::DeleteLocalModel(eng));
+                                        }
+                                    } else if secondary_button_sized(
+                                        ui,
+                                        "Download",
+                                        Vec2::new(78.0, 24.0),
+                                        t,
+                                    )
+                                    .clicked()
+                                    {
+                                        emitted = Some(SettingsAction::DownloadLocalModel(eng));
+                                    }
+                                });
+                            });
+                        }
+
+                        if let Some(ref note) = state.model_status_note {
+                            ui.label(RichText::new(note).size(10.5).color(t.danger));
+                        }
+                    });
+            } else {
+                // Cloud OpenAI-compatible STT settings (Groq / OpenAI / custom server)
+                field_label(ui, "STT API key (Groq / OpenAI)", t);
+                ui.horizontal(|ui| {
+                    let toggle_w = 56.0;
+                    let edit_w = (ui.available_width() - toggle_w - 8.0).max(120.0);
+                    ui.add_sized(
+                        [edit_w, 27.0],
+                        TextEdit::singleline(&mut state.draft.stt_api_key)
+                            .password(!state.show_stt_key)
+                            .hint_text("gsk_... or sk-..."),
+                    );
+                    let toggle_lbl = if state.show_stt_key { "Hide" } else { "Show" };
+                    if secondary_button_sized(ui, toggle_lbl, Vec2::new(toggle_w, 27.0), t).clicked()
+                    {
+                        state.show_stt_key = !state.show_stt_key;
+                    }
+                });
+
+                let avail = ui.available_width();
+                let gap = 8.0;
+                let url_w = ((avail - gap) * 0.58).max(120.0);
+                let model_w = (avail - gap - url_w).max(90.0);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.5;
+                        field_label(ui, "STT Base URL", t);
+                        ui.add_sized(
+                            [url_w, 27.0],
+                            TextEdit::singleline(&mut state.draft.stt_base_url)
+                                .hint_text("https://api.groq.com/openai/v1"),
+                        );
+                    });
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.5;
+                        field_label(ui, "STT Model", t);
+                        ui.add_sized(
+                            [model_w, 27.0],
+                            TextEdit::singleline(&mut state.draft.stt_model)
+                                .hint_text("whisper-large-v3-turbo"),
+                        );
+                    });
+                });
+            }
+        });
+
+    paint_section_accent_bar(ui, resp.response.rect, t.accent_jade);
+    emitted
+}
+
+fn render_free_services_section(ui: &mut Ui, state: &mut SettingsDialogState, t: &ThemeTokens) {
     let resp = Frame::none()
         .inner_margin(Margin {
             left: 24.0,
@@ -219,55 +515,27 @@ fn render_free_services_section(
 
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(tr(lang, "免费翻译服务", "Free Translation Services"))
+                    RichText::new("Free Translation Services")
                         .size(13.0)
                         .strong()
                         .color(t.ink_primary),
                 );
-                service_kind_badge(
-                    ui,
-                    tr(lang, "无需 API 密钥", "No API key"),
-                    t.accent_bing,
-                    t.accent_bing_soft,
-                    t.bing_border,
-                );
+                service_kind_badge(ui, "No API key", t.accent_google, t.accent_google_soft, t.google_border);
             });
 
             ui.label(
-                RichText::new(tr(
-                    lang,
-                    "可自由开启或关闭任意内置免费翻译服务，也可随时在翻译弹窗中一键切换。",
+                RichText::new(
                     "Enable any combination of built-in free translators. You can also toggle services anytime in the popover.",
-                ))
+                )
                 .size(11.0)
                 .color(t.ink_muted),
             );
 
             render_free_service_toggle_row(
                 ui,
-                service_display_name(TranslationService::Bing, lang),
-                tr(
-                    lang,
-                    "微软必应神经机器翻译，国内外直连可用，无需 API 密钥。",
-                    "Microsoft Bing neural translation — works globally without a key.",
-                ),
-                &mut state.draft.enable_bing,
-                lang,
-                t.accent_bing,
-                t.accent_bing_soft,
-                t.bing_border,
-                t,
-            );
-            render_free_service_toggle_row(
-                ui,
-                service_display_name(TranslationService::Google, lang),
-                tr(
-                    lang,
-                    "谷歌神经机器翻译，支持长段落换行保留，无需 API 密钥。",
-                    "Fast neural translation via Google — preserves paragraphs.",
-                ),
+                "Google Translate",
+                "Fast neural translation via Google — preserves paragraphs.",
                 &mut state.draft.enable_google,
-                lang,
                 t.accent_google,
                 t.accent_google_soft,
                 t.google_border,
@@ -275,14 +543,19 @@ fn render_free_services_section(
             );
             render_free_service_toggle_row(
                 ui,
-                service_display_name(TranslationService::MyMemory, lang),
-                tr(
-                    lang,
-                    "免费开放的社区与机器翻译 REST 接口，无需 API 密钥。",
-                    "Free public community & machine translation REST API.",
-                ),
+                "Bing Translator",
+                "Microsoft Bing neural translation — works globally without a key.",
+                &mut state.draft.enable_bing,
+                t.accent_bing,
+                t.accent_bing_soft,
+                t.bing_border,
+                t,
+            );
+            render_free_service_toggle_row(
+                ui,
+                "MyMemory",
+                "Free public community & machine translation REST API.",
                 &mut state.draft.enable_mymemory,
-                lang,
                 t.accent_mymemory,
                 t.accent_mymemory_soft,
                 t.mymemory_border,
@@ -290,7 +563,7 @@ fn render_free_services_section(
             );
         });
 
-    paint_section_accent_bar(ui, resp.response.rect, t.accent_bing);
+    paint_section_accent_bar(ui, resp.response.rect, t.accent_google);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -299,7 +572,6 @@ fn render_free_service_toggle_row(
     name: &str,
     description: &str,
     enabled: &mut bool,
-    lang: UiLanguage,
     accent: Color32,
     accent_soft: Color32,
     accent_border: Color32,
@@ -329,15 +601,9 @@ fn render_free_service_toggle_row(
                     );
                 }
                 ui.label(RichText::new(name).size(12.0).strong().color(t.ink_primary));
-                service_kind_badge(
-                    ui,
-                    tr(lang, "免费", "Free"),
-                    accent,
-                    accent_soft,
-                    accent_border,
-                );
+                service_kind_badge(ui, "Free", accent, accent_soft, accent_border);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.checkbox(enabled, tr(lang, "启用", "Enabled"));
+                    ui.checkbox(enabled, "Enabled");
                 });
             });
 
@@ -362,12 +628,7 @@ fn service_kind_badge(
         });
 }
 
-fn render_deepseek_section(
-    ui: &mut Ui,
-    state: &mut SettingsDialogState,
-    lang: UiLanguage,
-    t: &ThemeTokens,
-) {
+fn render_deepseek_section(ui: &mut Ui, state: &mut SettingsDialogState, t: &ThemeTokens) {
     let resp = Frame::none()
         .inner_margin(Margin {
             left: 24.0,
@@ -388,27 +649,23 @@ fn render_deepseek_section(
                 );
                 service_kind_badge(
                     ui,
-                    tr(lang, "API 密钥", "API key"),
+                    "API key",
                     t.accent_cobalt,
                     t.accent_cobalt_soft,
                     t.cobalt_border,
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.checkbox(&mut state.draft.enable_deepseek, tr(lang, "启用", "Enabled"));
+                    ui.checkbox(&mut state.draft.enable_deepseek, "Enabled");
                 });
             });
 
             ui.label(
-                RichText::new(tr(
-                    lang,
-                    "使用你自己的 DeepSeek API 密钥进行实时流式上下文翻译。",
-                    "Powers streaming contextual translation with your DeepSeek API key.",
-                ))
-                .size(11.0)
-                .color(t.ink_muted),
+                RichText::new("Powers streaming contextual translation with your DeepSeek API key.")
+                    .size(11.0)
+                    .color(t.ink_muted),
             );
 
-            field_label(ui, tr(lang, "API 密钥", "API key"), t);
+            field_label(ui, "API key", t);
             ui.horizontal(|ui| {
                 let toggle_w = 56.0;
                 let edit_w = (ui.available_width() - toggle_w - 8.0).max(120.0);
@@ -418,11 +675,7 @@ fn render_deepseek_section(
                         .password(!state.show_ds_key)
                         .hint_text("sk-..."),
                 );
-                let toggle_lbl = if state.show_ds_key {
-                    tr(lang, "隐藏", "Hide")
-                } else {
-                    tr(lang, "显示", "Show")
-                };
+                let toggle_lbl = if state.show_ds_key { "Hide" } else { "Show" };
                 if secondary_button_sized(ui, toggle_lbl, Vec2::new(toggle_w, 27.0), t).clicked() {
                     state.show_ds_key = !state.show_ds_key;
                 }
@@ -436,7 +689,7 @@ fn render_deepseek_section(
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 3.5;
-                    field_label(ui, tr(lang, "接口地址 (Base URL)", "Base URL"), t);
+                    field_label(ui, "Base URL", t);
                     ui.add_sized(
                         [url_w, 27.0],
                         TextEdit::singleline(&mut state.draft.deepseek_base_url)
@@ -445,7 +698,7 @@ fn render_deepseek_section(
                 });
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 3.5;
-                    field_label(ui, tr(lang, "模型 (Model)", "Model"), t);
+                    field_label(ui, "Model", t);
                     ui.add_sized(
                         [model_w, 27.0],
                         TextEdit::singleline(&mut state.draft.deepseek_model)
@@ -458,12 +711,7 @@ fn render_deepseek_section(
     paint_section_accent_bar(ui, resp.response.rect, t.accent_cobalt);
 }
 
-fn render_youdao_section(
-    ui: &mut Ui,
-    state: &mut SettingsDialogState,
-    lang: UiLanguage,
-    t: &ThemeTokens,
-) {
+fn render_youdao_section(ui: &mut Ui, state: &mut SettingsDialogState, t: &ThemeTokens) {
     let resp = Frame::none()
         .inner_margin(Margin {
             left: 24.0,
@@ -477,49 +725,32 @@ fn render_youdao_section(
 
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(service_display_name(TranslationService::Youdao, lang))
+                    RichText::new("Youdao Dictionary")
                         .size(13.0)
                         .strong()
                         .color(t.ink_primary),
                 );
-                service_kind_badge(
-                    ui,
-                    tr(lang, "免费", "Free"),
-                    t.accent_jade,
-                    t.accent_jade_soft,
-                    t.jade_border,
-                );
+                service_kind_badge(ui, "Free", t.accent_jade, t.accent_jade_soft, t.jade_border);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.checkbox(&mut state.draft.enable_youdao, tr(lang, "启用", "Enabled"));
+                    ui.checkbox(&mut state.draft.enable_youdao, "Enabled");
                 });
             });
 
             ui.label(
-                RichText::new(tr(
-                    lang,
-                    "内置免费词典与句子翻译，无需密钥即可使用；下方的官方 OpenAPI 凭据为可选项。",
+                RichText::new(
                     "Built-in dictionary works without keys. OpenAPI credentials below are optional.",
-                ))
+                )
                 .size(11.0)
                 .color(t.ink_muted),
             );
 
-            field_label(
-                ui,
-                tr(lang, "OpenAPI 应用 ID（可选）", "OpenAPI app key (optional)"),
-                t,
-            );
+            field_label(ui, "OpenAPI app key (optional)", t);
             ui.add_sized(
                 [ui.available_width(), 27.0],
-                TextEdit::singleline(&mut state.draft.youdao_app_key)
-                    .hint_text(tr(lang, "可选", "Optional")),
+                TextEdit::singleline(&mut state.draft.youdao_app_key).hint_text("Optional"),
             );
 
-            field_label(
-                ui,
-                tr(lang, "OpenAPI 应用密钥（可选）", "OpenAPI app secret (optional)"),
-                t,
-            );
+            field_label(ui, "OpenAPI app secret (optional)", t);
             ui.horizontal(|ui| {
                 let toggle_w = 56.0;
                 let edit_w = (ui.available_width() - toggle_w - 8.0).max(120.0);
@@ -527,13 +758,9 @@ fn render_youdao_section(
                     [edit_w, 27.0],
                     TextEdit::singleline(&mut state.draft.youdao_app_secret)
                         .password(!state.show_yd_secret)
-                        .hint_text(tr(lang, "可选", "Optional")),
+                        .hint_text("Optional"),
                 );
-                let toggle_lbl = if state.show_yd_secret {
-                    tr(lang, "隐藏", "Hide")
-                } else {
-                    tr(lang, "显示", "Show")
-                };
+                let toggle_lbl = if state.show_yd_secret { "Hide" } else { "Show" };
                 if secondary_button_sized(ui, toggle_lbl, Vec2::new(toggle_w, 27.0), t).clicked() {
                     state.show_yd_secret = !state.show_yd_secret;
                 }
@@ -543,12 +770,7 @@ fn render_youdao_section(
     paint_section_accent_bar(ui, resp.response.rect, t.accent_jade);
 }
 
-fn render_behavior_section(
-    ui: &mut Ui,
-    state: &mut SettingsDialogState,
-    lang: UiLanguage,
-    t: &ThemeTokens,
-) {
+fn render_behavior_section(ui: &mut Ui, state: &mut SettingsDialogState, t: &ThemeTokens) {
     let resp = Frame::none()
         .inner_margin(Margin {
             left: 24.0,
@@ -561,39 +783,17 @@ fn render_behavior_section(
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
 
             ui.label(
-                RichText::new(tr(lang, "行为与外观", "Behavior & Appearance"))
+                RichText::new("Behavior & Appearance")
                     .size(13.0)
                     .strong()
                     .color(t.ink_primary),
             );
 
-            // UI Language selector (Simplified Chinese / English)
-            ui.horizontal(|ui| {
-                field_label(ui, tr(lang, "界面语言", "UI language"), t);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ComboBox::from_id_salt("glossa_settings_ui_lang_combo")
-                        .width(148.0)
-                        .selected_text(state.draft.ui_language.display_name())
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut state.draft.ui_language,
-                                UiLanguage::Zh,
-                                UiLanguage::Zh.display_name(),
-                            );
-                            ui.selectable_value(
-                                &mut state.draft.ui_language,
-                                UiLanguage::En,
-                                UiLanguage::En.display_name(),
-                            );
-                        });
-                });
-            });
-
             // Hover icon checkbox + dwell ms
             ui.horizontal(|ui| {
                 ui.checkbox(
                     &mut state.draft.enable_hover_icon,
-                    tr(lang, "划词显示悬浮图标", "Hover icon on text selection"),
+                    "Hover icon on text selection",
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_enabled(
@@ -603,36 +803,31 @@ fn render_behavior_section(
                             .speed(5)
                             .suffix(" ms"),
                     )
-                    .on_hover_text(tr(
-                        lang,
-                        "鼠标悬停在悬浮图标上触发翻译的延迟时间",
-                        "Hover dwell delay before opening translation",
-                    ));
+                    .on_hover_text("Hover dwell delay before opening translation");
                 });
             });
 
             ui.checkbox(
                 &mut state.draft.auto_translate_screenshot,
-                tr(
-                    lang,
-                    "自动翻译剪贴板截图",
-                    "Auto-translate clipboard screenshots",
-                ),
+                "Auto-translate clipboard screenshots",
             )
-            .on_hover_text(tr(
-                lang,
-                "当剪贴板出现新截图（如 Win+Shift+S、Snipaste）或按 Ctrl+Alt+D 时自动 OCR 识别并翻译",
+            .on_hover_text(
                 "Automatically OCR and translate screenshots copied to clipboard (e.g. Win+Shift+S, Snipaste) and on Ctrl+Alt+D",
-            ));
+            );
+
+            ui.checkbox(&mut state.draft.pin_by_default, "Pin window by default")
+                .on_hover_text(
+                    "Keep the translation popover pinned by default so clicking outside does not dismiss it",
+                );
 
             ui.checkbox(
                 &mut state.draft.auto_start,
-                tr(lang, "开机自动启动 Glossa", "Launch Glossa when Windows starts"),
+                "Launch Glossa when Windows starts",
             );
 
             // Font size selector (11..=22 px)
             ui.horizontal(|ui| {
-                field_label(ui, tr(lang, "阅读字体大小", "Reading font size"), t);
+                field_label(ui, "Reading font size", t);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add(
                         DragValue::new(&mut state.draft.font_size)
@@ -640,19 +835,18 @@ fn render_behavior_section(
                             .speed(0.2)
                             .suffix(" px"),
                     )
-                    .on_hover_text(tr(
-                        lang,
-                        "翻译结果正文的基础字号（11–22 px）",
-                        "Base reading font size for translations (11–22 px)",
-                    ));
+                    .on_hover_text("Base reading font size for translations (11–22 px)");
                 });
             });
 
             // Theme selector (Porcelain Light / Obsidian Slate)
             ui.horizontal(|ui| {
-                field_label(ui, tr(lang, "界面主题", "Color theme"), t);
+                field_label(ui, "Color theme", t);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let current_name = theme_display_name(state.draft.theme, lang);
+                    let current_name = match state.draft.theme {
+                        ThemeMode::Light => "Porcelain Light",
+                        ThemeMode::Dark => "Obsidian Slate",
+                    };
                     ComboBox::from_id_salt("glossa_settings_theme_combo")
                         .width(148.0)
                         .selected_text(current_name)
@@ -660,12 +854,12 @@ fn render_behavior_section(
                             ui.selectable_value(
                                 &mut state.draft.theme,
                                 ThemeMode::Light,
-                                theme_display_name(ThemeMode::Light, lang),
+                                "Porcelain Light",
                             );
                             ui.selectable_value(
                                 &mut state.draft.theme,
                                 ThemeMode::Dark,
-                                theme_display_name(ThemeMode::Dark, lang),
+                                "Obsidian Slate",
                             );
                         });
                 });
@@ -674,11 +868,16 @@ fn render_behavior_section(
             // Hotkey keycap badges
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                field_label(ui, tr(lang, "翻译快捷键", "Translate"), t);
+                field_label(ui, "Translate", t);
                 keycap_badge(ui, &state.draft.hotkey_display, t);
                 ui.add_space(6.0);
-                field_label(ui, tr(lang, "截图快捷键", "Screenshot"), t);
+                field_label(ui, "Screenshot", t);
                 keycap_badge(ui, &state.draft.screenshot_hotkey_display, t);
+                if state.draft.enable_live_speech {
+                    ui.add_space(6.0);
+                    field_label(ui, "Live Speech", t);
+                    keycap_badge(ui, &state.draft.live_speech_hotkey_display, t);
+                }
             });
         });
 
@@ -799,8 +998,10 @@ mod tests {
     #[test]
     fn settings_dialog_open_with_clamps_and_sanitizes() {
         let mut cfg = AppConfig::default();
+        assert!(!cfg.pin_by_default);
         cfg.hover_dwell_ms = 999;
         cfg.font_size = 5;
+        cfg.pin_by_default = true;
         cfg.deepseek_base_url = "  ".to_owned();
         cfg.deepseek_model = "".to_owned();
 
@@ -809,6 +1010,7 @@ mod tests {
         assert!(dlg.open);
         assert_eq!(dlg.draft.hover_dwell_ms, 600);
         assert_eq!(dlg.draft.font_size, 11);
+        assert!(dlg.draft.pin_by_default);
         assert_eq!(dlg.draft.deepseek_base_url, "https://api.deepseek.com");
         assert_eq!(dlg.draft.deepseek_model, "deepseek-chat");
 
@@ -817,5 +1019,6 @@ mod tests {
         let cleaned = sanitize_draft(&dlg.draft);
         assert_eq!(cleaned.deepseek_api_key, "sk-test");
         assert_eq!(cleaned.youdao_app_key, "key");
+        assert!(cleaned.pin_by_default);
     }
 }

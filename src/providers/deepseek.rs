@@ -8,10 +8,36 @@ use futures_util::StreamExt;
 use serde_json::Value;
 
 use crate::lang::is_dictionary_query;
-use crate::models::{DeepSeekResult, LangCode, LanguagePair};
+use crate::models::{
+    DeepSeekResult, LangCode, LanguagePair, NaturalEnglishResult, NaturalEnglishVariant,
+};
 
 const DEFAULT_BASE_URL: &str = "https://api.deepseek.com";
 const DEFAULT_MODEL: &str = "deepseek-chat";
+
+/// Sentinel output emitted by DeepSeek live speech translation when ASR input is non-English noise.
+pub const LIVE_SPEECH_IGNORE_TOKEN: &str = "[IGNORE]";
+
+/// Final result from a real-time English-to-Chinese live speech translation call.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LiveDeepSeekResult {
+    pub query: String,
+    pub translation: String,
+    pub ignored: bool,
+    pub model: String,
+    pub error: Option<String>,
+    pub elapsed_ms: u64,
+}
+
+/// Final result from a streaming English sentence explanation call.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ExplainSentenceResult {
+    pub query: String,
+    pub explanation: String,
+    pub model: String,
+    pub error: Option<String>,
+    pub elapsed_ms: u64,
+}
 
 /// Parsed Server-Sent Events (SSE) line outcome for DeepSeek streaming responses.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +74,152 @@ pub fn build_system_prompt(text: &str, pair: LanguagePair) -> String {
              Output ONLY the translation with no commentary or quotes."
         )
     }
+}
+
+/// Build the system prompt for rewriting an English sentence into multiple natural registers.
+pub fn build_natural_english_prompt() -> &'static str {
+    "You are a native English editor. Rewrite the user's English sentence into 3 natural, \
+     idiomatic English versions across different registers while preserving the exact meaning:\n\
+     - Casual: relaxed everyday spoken English\n\
+     - Natural: clear, idiomatic standard English\n\
+     - Professional: polished workplace or formal English\n\
+     Output ONLY 3 lines in this exact format, with no numbering, bullets, markdown, quotes, or extra commentary:\n\
+     Casual: <sentence>\n\
+     Natural: <sentence>\n\
+     Professional: <sentence>"
+}
+
+/// Build the system prompt for real-time English-to-Chinese live speech subtitles with an
+/// `[IGNORE]` guardrail against non-English or garbled ASR noise.
+pub fn build_live_english_translate_prompt() -> &'static str {
+    "You are a real-time English-to-Chinese subtitle translator for spoken audio (e.g., YouTube videos).\n\
+     Translate natural spoken English into concise, idiomatic Simplified Chinese.\n\
+     CRITICAL RULE: The input comes from an English-only speech recognizer. If the input is NOT genuine, \
+     meaningful spoken English — for example, Chinese/pinyin text, non-English/Chinese speech garbled \
+     into nonsensical unrelated English words, or meaningless background noise fragments — output ONLY \
+     [IGNORE] and nothing else.\n\
+     Otherwise, output ONLY the Chinese translation with no commentary, quotes, or prefix."
+}
+
+/// Strip leading whitespace and optional wrapping quotes/backticks around a sentinel response.
+fn strip_sentinel_wrappers(text: &str) -> &str {
+    text.trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`' | '“' | '”'))
+        .trim()
+}
+
+/// Return `true` if a live speech translation response explicitly signals `[IGNORE]`
+/// (empty or cancelled streams are NOT treated as ignore).
+pub fn is_live_ignore_response(text: &str) -> bool {
+    let cleaned = strip_sentinel_wrappers(text);
+    !cleaned.is_empty() && cleaned.to_ascii_lowercase().starts_with("[ignore]")
+}
+
+/// Build the system prompt for explaining an English sentence to a Chinese learner.
+pub fn build_explain_sentence_prompt() -> &'static str {
+    "You are a clear, concise English teacher helping a Chinese learner understand an English sentence \
+     they just encountered (e.g. in a video or article).\n\
+     Explain in Simplified Chinese using this clean, scannable format (no markdown tables, no greetings, no filler):\n\
+     【句意】用通俗自然的中文讲清这句话在语境中的核心含义。\n\
+     【关键词与表达】挑出难词、短语、习语或地道口语表达，解释含义和用法（若都是基础词可省略此项）。\n\
+     【句式与语法】简明点出关键句型、省略、从句或语气 nuance（若结构简单可省略或一句话带过）。\n\
+     Keep it concise and easy to read (typically 80–180 Chinese characters unless the sentence is complex)."
+}
+
+fn strip_list_prefix(line: &str) -> &str {
+    let s = line.trim_start();
+    if let Some(rest) = s
+        .strip_prefix("- ")
+        .or_else(|| s.strip_prefix("* "))
+        .or_else(|| s.strip_prefix("• "))
+    {
+        return rest.trim_start();
+    }
+
+    // Handle numbered list prefixes such as "1. ", "2) ", "3: "
+    let digit_end = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_end > 0 && digit_end <= 2 {
+        let after_digits = &s[digit_end..];
+        if let Some(rest) = after_digits
+            .strip_prefix('.')
+            .or_else(|| after_digits.strip_prefix(')'))
+        {
+            if rest.starts_with(char::is_whitespace) {
+                return rest.trim_start();
+            }
+        }
+    }
+
+    s
+}
+
+fn normalize_variant_style(raw_label: &str) -> Option<&'static str> {
+    let cleaned: String = raw_label
+        .chars()
+        .filter(|c| !matches!(c, '*' | '_' | '`' | '[' | ']' | '"' | '\''))
+        .collect();
+    match cleaned.trim().to_ascii_lowercase().as_str() {
+        "casual" | "everyday" | "conversational" | "informal" | "colloquial" => Some("Casual"),
+        "natural" | "standard" | "idiomatic" | "neutral" | "native" => Some("Natural"),
+        "professional" | "formal" | "business" | "polished" | "polite" => Some("Professional"),
+        "concise" | "brief" | "short" => Some("Concise"),
+        _ => None,
+    }
+}
+
+fn clean_variant_body(raw_body: &str) -> String {
+    let mut s = raw_body.trim();
+    // Strip stray leading markdown closing asterisks like "**Casual:** text" -> "* text" if any
+    s = s.trim_start_matches('*').trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        let inner = &s[1..s.len() - 1];
+        if !inner.contains('"') {
+            s = inner.trim();
+        }
+    } else if s.starts_with('“') && s.ends_with('”') {
+        let inner = &s['“'.len_utf8()..s.len() - '”'.len_utf8()];
+        if !inner.contains('“') && !inner.contains('”') {
+            s = inner.trim();
+        }
+    }
+    s.to_string()
+}
+
+/// Parse styled natural English variants (e.g. `Casual: ...`, `Natural: ...`, `Professional: ...`)
+/// from complete or partially streamed DeepSeek output.
+pub fn parse_natural_english_variants(raw: &str) -> Vec<NaturalEnglishVariant> {
+    let mut variants = Vec::new();
+    for raw_line in raw.lines() {
+        let line = strip_list_prefix(raw_line.trim());
+        if line.is_empty() {
+            continue;
+        }
+        let colon_pos = line.find([':', '：']);
+        let Some(pos) = colon_pos else {
+            continue;
+        };
+        if pos == 0 || pos > 32 {
+            continue;
+        }
+        let sep_len = if line[pos..].starts_with('：') {
+            '：'.len_utf8()
+        } else {
+            1
+        };
+        let label = &line[..pos];
+        let body = &line[pos + sep_len..];
+        let Some(style) = normalize_variant_style(label) else {
+            continue;
+        };
+        let text = clean_variant_body(body);
+        if !text.is_empty() {
+            variants.push(NaturalEnglishVariant {
+                style: style.to_string(),
+                text,
+            });
+        }
+    }
+    variants
 }
 
 /// Parse a single SSE line from a DeepSeek Chat Completions stream.
@@ -202,52 +374,42 @@ impl DeepSeekTranslator {
         }
     }
 
-    /// Stream a translation from DeepSeek, invoking `on_chunk` for each text delta.
-    pub async fn translate_stream<F>(
+    async fn chat_completion_stream<F>(
         &self,
-        text: &str,
-        pair: LanguagePair,
+        system_prompt: &str,
+        user_text: &str,
+        temperature: f64,
         mut on_chunk: Option<F>,
         cancel: Option<Arc<AtomicBool>>,
-    ) -> DeepSeekResult
+    ) -> (String, Option<String>, u64)
     where
         F: FnMut(&str) + Send,
     {
         let start = Instant::now();
-        if text.trim().is_empty() || is_cancelled(&cancel) {
-            return DeepSeekResult {
-                query: text.to_string(),
-                translation: String::new(),
-                model: self.model.clone(),
-                error: None,
-                elapsed_ms: 0,
-                is_streaming: false,
-            };
+        if user_text.trim().is_empty() || is_cancelled(&cancel) {
+            return (String::new(), None, 0);
         }
 
         if self.api_key.is_empty() {
-            return DeepSeekResult {
-                query: text.to_string(),
-                translation: String::new(),
-                model: self.model.clone(),
-                error: Some(
+            return (
+                String::new(),
+                Some(
                     "DeepSeek API key is not configured. Set DEEPSEEK_API_KEY in Settings or .env."
                         .to_string(),
                 ),
-                elapsed_ms: 0,
-                is_streaming: false,
-            };
+                0,
+            );
         }
 
         let url = format!("{}/chat/completions", self.base_url);
         let payload = serde_json::json!({
             "model": self.model,
             "messages": [
-                {"role": "system", "content": build_system_prompt(text, pair)},
-                {"role": "user", "content": text},
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_text},
             ],
             "stream": true,
-            "temperature": 0.2,
+            "temperature": temperature,
         });
 
         let mut output = String::new();
@@ -256,7 +418,10 @@ impl DeepSeekTranslator {
         let response = match self
             .client
             .post(&url)
-            .header(reqwest::header::AUTHORIZATION, format!("Bearer {}", self.api_key))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {}", self.api_key),
+            )
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .header(reqwest::header::ACCEPT, "text/event-stream")
             .json(&payload)
@@ -268,14 +433,7 @@ impl DeepSeekTranslator {
                 if !is_cancelled(&cancel) {
                     error = Some(self.classify_reqwest_error(&err));
                 }
-                return DeepSeekResult {
-                    query: text.to_string(),
-                    translation: String::new(),
-                    model: self.model.clone(),
-                    error,
-                    elapsed_ms: start.elapsed().as_millis() as u64,
-                    is_streaming: false,
-                };
+                return (String::new(), error, start.elapsed().as_millis() as u64);
             }
         };
 
@@ -389,13 +547,209 @@ impl DeepSeekTranslator {
             }
         }
 
+        (
+            output.trim().to_string(),
+            error,
+            start.elapsed().as_millis() as u64,
+        )
+    }
+
+    /// Stream a translation from DeepSeek, invoking `on_chunk` for each text delta.
+    pub async fn translate_stream<F>(
+        &self,
+        text: &str,
+        pair: LanguagePair,
+        on_chunk: Option<F>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> DeepSeekResult
+    where
+        F: FnMut(&str) + Send,
+    {
+        let system_prompt = build_system_prompt(text, pair);
+        let (translation, error, elapsed_ms) = self
+            .chat_completion_stream(&system_prompt, text, 0.2, on_chunk, cancel)
+            .await;
+
         DeepSeekResult {
             query: text.to_string(),
-            translation: output.trim().to_string(),
+            translation,
             model: self.model.clone(),
             error,
-            elapsed_ms: start.elapsed().as_millis() as u64,
+            elapsed_ms,
             is_streaming: false,
+        }
+    }
+
+    /// Stream natural English rewrites (Casual / Natural / Professional) for a selected English sentence.
+    pub async fn natural_english_stream<F>(
+        &self,
+        text: &str,
+        on_chunk: Option<F>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> NaturalEnglishResult
+    where
+        F: FnMut(&str) + Send,
+    {
+        let (raw_text, error, elapsed_ms) = self
+            .chat_completion_stream(
+                build_natural_english_prompt(),
+                text,
+                0.4,
+                on_chunk,
+                cancel,
+            )
+            .await;
+
+        let variants = if error.is_none() {
+            parse_natural_english_variants(&raw_text)
+        } else {
+            Vec::new()
+        };
+
+        NaturalEnglishResult {
+            query: text.to_string(),
+            variants,
+            raw_text,
+            model: self.model.clone(),
+            error,
+            elapsed_ms,
+        }
+    }
+
+    /// Stream a real-time English-to-Chinese live speech translation, gating out `[IGNORE]`
+    /// responses without adding latency to genuine Chinese translations.
+    pub async fn translate_live_english_stream<F>(
+        &self,
+        text: &str,
+        mut on_chunk: Option<F>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> LiveDeepSeekResult
+    where
+        F: FnMut(&str) + Send,
+    {
+        let mut buffering = true;
+        let mut pending = String::new();
+
+        let (raw, error, elapsed_ms) = {
+            let gated_cb = |delta: &str| {
+                if !buffering {
+                    if let Some(ref mut cb) = on_chunk {
+                        cb(delta);
+                    }
+                    return;
+                }
+
+                pending.push_str(delta);
+                let trimmed = pending
+                    .trim_start()
+                    .trim_start_matches(|c| matches!(c, '"' | '\'' | '`' | '“'));
+                if trimmed.is_empty() {
+                    return;
+                }
+
+                let lower = trimmed.to_ascii_lowercase();
+                let target = "[ignore]";
+                let could_be_ignore = target.starts_with(&lower) || lower.starts_with(target);
+                if !could_be_ignore {
+                    buffering = false;
+                    if let Some(ref mut cb) = on_chunk {
+                        cb(&pending);
+                    }
+                    pending.clear();
+                }
+            };
+
+            self.chat_completion_stream(
+                build_live_english_translate_prompt(),
+                text,
+                0.15,
+                Some(gated_cb),
+                cancel.clone(),
+            )
+            .await
+        };
+
+        if error.is_some() || is_cancelled(&cancel) {
+            return LiveDeepSeekResult {
+                query: text.to_string(),
+                translation: raw,
+                ignored: false,
+                model: self.model.clone(),
+                error,
+                elapsed_ms,
+            };
+        }
+
+        if is_live_ignore_response(&raw) {
+            return LiveDeepSeekResult {
+                query: text.to_string(),
+                translation: String::new(),
+                ignored: true,
+                model: self.model.clone(),
+                error: None,
+                elapsed_ms,
+            };
+        }
+
+        if buffering && !pending.is_empty() {
+            if let Some(ref mut cb) = on_chunk {
+                cb(&pending);
+            }
+        }
+
+        LiveDeepSeekResult {
+            query: text.to_string(),
+            translation: raw,
+            ignored: false,
+            model: self.model.clone(),
+            error: None,
+            elapsed_ms,
+        }
+    }
+
+    /// Stream a concise Chinese explanation of an English sentence for learners.
+    pub async fn explain_sentence_stream<F>(
+        &self,
+        sentence: &str,
+        translation_hint: Option<&str>,
+        on_chunk: Option<F>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> ExplainSentenceResult
+    where
+        F: FnMut(&str) + Send,
+    {
+        let trimmed_sentence = sentence.trim();
+        if trimmed_sentence.is_empty() {
+            return ExplainSentenceResult {
+                query: sentence.to_string(),
+                explanation: String::new(),
+                model: self.model.clone(),
+                error: None,
+                elapsed_ms: 0,
+            };
+        }
+
+        let user_msg = match translation_hint.map(str::trim).filter(|h| !h.is_empty()) {
+            Some(h) => format!("English sentence: {trimmed_sentence}\nCurrent translation: {h}"),
+            None => trimmed_sentence.to_string(),
+        };
+
+        let (explanation, error, elapsed_ms) = self
+            .chat_completion_stream(
+                build_explain_sentence_prompt(),
+                &user_msg,
+                0.3,
+                on_chunk,
+                cancel,
+            )
+            .await;
+
+        ExplainSentenceResult {
+            query: sentence.to_string(),
+            explanation,
+            model: self.model.clone(),
+            error,
+            elapsed_ms,
         }
     }
 
@@ -433,7 +787,7 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
 
-    fn read_http_request(stream: &mut std::net::TcpStream) {
+    fn read_http_request(stream: &mut std::net::TcpStream) -> String {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
         let mut req_buf = Vec::new();
         let mut tmp = [0u8; 1024];
@@ -467,6 +821,7 @@ mod tests {
                 Err(_) => break,
             }
         }
+        String::from_utf8_lossy(&req_buf).into_owned()
     }
 
     fn spawn_mock_server(response_chunks: Vec<Vec<u8>>) -> String {
@@ -474,7 +829,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
-                read_http_request(&mut stream);
+                let _ = read_http_request(&mut stream);
                 for chunk in response_chunks {
                     let _ = stream.write_all(&chunk);
                     let _ = stream.flush();
@@ -482,6 +837,25 @@ mod tests {
             }
         });
         format!("http://{addr}")
+    }
+
+    fn spawn_mock_server_capturing_request(
+        response_chunks: Vec<Vec<u8>>,
+    ) -> (String, std::sync::mpsc::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock listener");
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let req = read_http_request(&mut stream);
+                let _ = tx.send(req);
+                for chunk in response_chunks {
+                    let _ = stream.write_all(&chunk);
+                    let _ = stream.flush();
+                }
+            }
+        });
+        (format!("http://{addr}"), rx)
     }
 
     fn make_local_translator(api_key: &str, base_url: String) -> DeepSeekTranslator {
@@ -697,5 +1071,258 @@ mod tests {
         let base_url = spawn_mock_server(vec![raw_resp.as_bytes().to_vec()]);
         let ds = make_local_translator("sk-mock", base_url);
         ds.prewarm().await;
+    }
+
+    #[test]
+    fn parse_natural_english_variants_handles_clean_and_markdown_formats() {
+        let clean = "Casual: Hey, got time to chat later?\n\
+                     Natural: Do you have some time to talk later?\n\
+                     Professional: Would you be available to speak later today?";
+        let parsed = parse_natural_english_variants(clean);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].style, "Casual");
+        assert_eq!(parsed[0].text, "Hey, got time to chat later?");
+        assert_eq!(parsed[1].style, "Natural");
+        assert_eq!(parsed[1].text, "Do you have some time to talk later?");
+        assert_eq!(parsed[2].style, "Professional");
+        assert_eq!(
+            parsed[2].text,
+            "Would you be available to speak later today?"
+        );
+
+        let messy = "Here are three natural options:\n\
+                     1. **Casual**: \"Let's grab a quick chat later.\"\n\
+                     - **Idiomatic:** Let's catch up later.\n\
+                     * Formal：Shall we connect later today?\n\
+                     Note: hope this helps!";
+        let parsed_messy = parse_natural_english_variants(messy);
+        assert_eq!(parsed_messy.len(), 3);
+        assert_eq!(parsed_messy[0].style, "Casual");
+        assert_eq!(parsed_messy[0].text, "Let's grab a quick chat later.");
+        assert_eq!(parsed_messy[1].style, "Natural");
+        assert_eq!(parsed_messy[1].text, "Let's catch up later.");
+        assert_eq!(parsed_messy[2].style, "Professional");
+        assert_eq!(parsed_messy[2].text, "Shall we connect later today?");
+
+        // Fullwidth colon label followed by an ASCII time colon in the body
+        let fullwidth_with_time = "Casual：Let's meet at 3:00 PM.\n\
+                                   Natural：Can we meet at 3:00 PM?\n\
+                                   Professional：Would 3:00 PM work for a meeting?";
+        let parsed_time = parse_natural_english_variants(fullwidth_with_time);
+        assert_eq!(parsed_time.len(), 3);
+        assert_eq!(parsed_time[0].style, "Casual");
+        assert_eq!(parsed_time[0].text, "Let's meet at 3:00 PM.");
+        assert_eq!(parsed_time[1].style, "Natural");
+        assert_eq!(parsed_time[1].text, "Can we meet at 3:00 PM?");
+        assert_eq!(parsed_time[2].style, "Professional");
+        assert_eq!(
+            parsed_time[2].text,
+            "Would 3:00 PM work for a meeting?"
+        );
+    }
+
+    #[tokio::test]
+    async fn natural_english_stream_parses_sse_variants() {
+        let sse_body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Casual: I'm really into this movie.\\n\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Natural: I really like this movie.\\n\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Professional: I thoroughly enjoyed this film.\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let raw_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse_body}"
+        );
+        let base_url = spawn_mock_server(vec![raw_resp.into_bytes()]);
+        let ds = make_local_translator("sk-mock", base_url);
+
+        let mut chunks = Vec::new();
+        let res = ds
+            .natural_english_stream(
+                "I very like this movie.",
+                Some(|chunk: &str| chunks.push(chunk.to_string())),
+                None,
+            )
+            .await;
+
+        assert!(res.error.is_none(), "unexpected error: {:?}", res.error);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(res.variants.len(), 3);
+        assert_eq!(res.variants[0].style, "Casual");
+        assert_eq!(res.variants[1].style, "Natural");
+        assert_eq!(res.variants[2].style, "Professional");
+    }
+
+    #[test]
+    fn is_live_ignore_response_matches_ignore_and_empty_only() {
+        assert!(is_live_ignore_response(LIVE_SPEECH_IGNORE_TOKEN));
+        assert!(is_live_ignore_response("[IGNORE]"));
+        assert!(is_live_ignore_response(" [ignore]. "));
+        assert!(is_live_ignore_response("\"[IGNORE]\""));
+        assert!(is_live_ignore_response("`[IGNORE]`"));
+        // Empty strings must NOT be classified as explicit [IGNORE]
+        assert!(!is_live_ignore_response(""));
+        assert!(!is_live_ignore_response("   \n\t "));
+        assert!(!is_live_ignore_response("你好"));
+        assert!(!is_live_ignore_response("[注意] 解释"));
+    }
+
+    #[tokio::test]
+    async fn translate_live_english_stream_cancelled_is_not_ignored() {
+        let cancel = Arc::new(AtomicBool::new(true));
+        let ds = make_local_translator("sk-mock", "http://127.0.0.1:9".to_string());
+        let res = ds
+            .translate_live_english_stream::<fn(&str)>("Hello world", None, Some(cancel))
+            .await;
+        assert!(!res.ignored);
+        assert!(res.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn translate_live_english_stream_emits_chinese_immediately() {
+        let sse_body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"，欢迎回来\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let raw_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse_body}"
+        );
+        let base_url = spawn_mock_server(vec![raw_resp.into_bytes()]);
+        let ds = make_local_translator("sk-mock", base_url);
+
+        let mut chunks = Vec::new();
+        let res = ds
+            .translate_live_english_stream(
+                "Hello, welcome back",
+                Some(|chunk: &str| chunks.push(chunk.to_string())),
+                None,
+            )
+            .await;
+
+        assert!(res.error.is_none(), "unexpected error: {:?}", res.error);
+        assert!(!res.ignored);
+        assert_eq!(res.query, "Hello, welcome back");
+        assert_eq!(res.translation, "你好，欢迎回来");
+        assert_eq!(chunks, vec!["你好", "，欢迎回来"]);
+    }
+
+    #[tokio::test]
+    async fn translate_live_english_stream_suppresses_split_ignore_token() {
+        let sse_body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"[IG\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"NORE]\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let raw_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse_body}"
+        );
+        let base_url = spawn_mock_server(vec![raw_resp.into_bytes()]);
+        let ds = make_local_translator("sk-mock", base_url);
+
+        let mut chunks = Vec::new();
+        let res = ds
+            .translate_live_english_stream(
+                "garbled chinese noise",
+                Some(|chunk: &str| chunks.push(chunk.to_string())),
+                None,
+            )
+            .await;
+
+        assert!(res.error.is_none(), "unexpected error: {:?}", res.error);
+        assert!(res.ignored);
+        assert!(res.translation.is_empty());
+        assert!(chunks.is_empty(), "expected 0 emitted chunks, got {chunks:?}");
+    }
+
+    #[tokio::test]
+    async fn translate_live_english_stream_flushes_bracket_prefix_once_diverged() {
+        // Case 1: Leading "[" buffered, then diverges when "注意] " arrives.
+        let sse_body_split = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"[\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"注意] \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"内容\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let raw_resp_split = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse_body_split}"
+        );
+        let base_url_split = spawn_mock_server(vec![raw_resp_split.into_bytes()]);
+        let ds_split = make_local_translator("sk-mock", base_url_split);
+
+        let mut chunks_split = Vec::new();
+        let res_split = ds_split
+            .translate_live_english_stream(
+                "Note: content",
+                Some(|chunk: &str| chunks_split.push(chunk.to_string())),
+                None,
+            )
+            .await;
+
+        assert!(res_split.error.is_none());
+        assert!(!res_split.ignored);
+        assert_eq!(res_split.translation, "[注意] 内容");
+        assert_eq!(chunks_split, vec!["[注意] ", "内容"]);
+
+        // Case 2: Single chunk "[注意] " followed by "内容".
+        let sse_body_direct = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"[注意] \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"内容\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let raw_resp_direct = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse_body_direct}"
+        );
+        let base_url_direct = spawn_mock_server(vec![raw_resp_direct.into_bytes()]);
+        let ds_direct = make_local_translator("sk-mock", base_url_direct);
+
+        let mut chunks_direct = Vec::new();
+        let res_direct = ds_direct
+            .translate_live_english_stream(
+                "Note: content",
+                Some(|chunk: &str| chunks_direct.push(chunk.to_string())),
+                None,
+            )
+            .await;
+
+        assert!(res_direct.error.is_none());
+        assert!(!res_direct.ignored);
+        assert_eq!(res_direct.translation, "[注意] 内容");
+        assert_eq!(chunks_direct, vec!["[注意] ", "内容"]);
+    }
+
+    #[tokio::test]
+    async fn explain_sentence_stream_streams_with_translation_hint() {
+        let sse_body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"【句意】别为小事纠结。\\n\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"【关键词与表达】sweat the small stuff：为琐事焦虑。\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let raw_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse_body}"
+        );
+        let (base_url, req_rx) = spawn_mock_server_capturing_request(vec![raw_resp.into_bytes()]);
+        let ds = make_local_translator("sk-mock", base_url);
+
+        let mut chunks = Vec::new();
+        let res = ds
+            .explain_sentence_stream(
+                "Don't sweat the small stuff.",
+                Some("别为小事烦恼。"),
+                Some(|chunk: &str| chunks.push(chunk.to_string())),
+                None,
+            )
+            .await;
+
+        assert!(res.error.is_none(), "unexpected error: {:?}", res.error);
+        assert_eq!(res.query, "Don't sweat the small stuff.");
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(
+            res.explanation,
+            "【句意】别为小事纠结。\n【关键词与表达】sweat the small stuff：为琐事焦虑。"
+        );
+
+        let captured_req = req_rx.recv().expect("captured HTTP request");
+        assert!(captured_req.contains("English sentence: Don't sweat the small stuff."));
+        assert!(captured_req.contains("Current translation: 别为小事烦恼。"));
     }
 }

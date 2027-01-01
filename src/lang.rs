@@ -108,6 +108,33 @@ pub fn is_dictionary_query(text: &str) -> bool {
     (1..=4).contains(&words)
 }
 
+/// Return `true` when `text` is an English sentence/expression being translated into Chinese,
+/// eligible for generating natural English rewrites.
+pub fn is_english_sentence_query(text: &str, pair: Option<LanguagePair>) -> bool {
+    let Some(pair) = pair else {
+        return false;
+    };
+    if pair.source != LangCode::En || pair.target != LangCode::Zh {
+        return false;
+    }
+
+    let stripped = text.trim();
+    if stripped.is_empty() || detect_language(stripped) != LangCode::En {
+        return false;
+    }
+
+    let mut token_count = 0usize;
+    let mut has_ascii_alpha = false;
+    for token in stripped.split_whitespace() {
+        token_count += 1;
+        if token.chars().any(is_ascii_latin) {
+            has_ascii_alpha = true;
+        }
+    }
+
+    token_count >= 2 && has_ascii_alpha
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,5 +222,26 @@ mod tests {
         assert!(!is_dictionary_query("人工智能正在改变世界。"));
         assert!(!is_dictionary_query("这是一个超过八个汉字的短语"));
         assert!(!is_dictionary_query("一二三四五六七八九")); // 9 ZH chars
+    }
+
+    #[test]
+    fn is_english_sentence_query_checks_pair_and_words() {
+        let en_zh = Some(LanguagePair::new(LangCode::En, LangCode::Zh));
+        let zh_en = Some(LanguagePair::new(LangCode::Zh, LangCode::En));
+
+        assert!(is_english_sentence_query("That makes sense.", en_zh));
+        assert!(is_english_sentence_query("I very like this movie.", en_zh));
+        assert!(is_english_sentence_query("I'm 25.", en_zh));
+        assert!(is_english_sentence_query("Line one.\nLine two.", en_zh));
+
+        // Single words, empty, non-English, or wrong direction are excluded
+        assert!(!is_english_sentence_query("serendipity", en_zh));
+        assert!(!is_english_sentence_query("", en_zh));
+        assert!(!is_english_sentence_query("   ", en_zh));
+        assert!(!is_english_sentence_query("123 456", en_zh));
+        assert!(!is_english_sentence_query("你好 世界", en_zh));
+        assert!(!is_english_sentence_query("用 Python 写代码", en_zh));
+        assert!(!is_english_sentence_query("That makes sense.", zh_en));
+        assert!(!is_english_sentence_query("That makes sense.", None));
     }
 }

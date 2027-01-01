@@ -7,13 +7,18 @@ use serde_json::json;
 
 use crate::config::load_config;
 use crate::lang::{detect_language, is_dictionary_query, resolve_language_pair};
-use crate::models::{LangCode, LanguagePair, RgbaImageData};
+use crate::models::{LangCode, LanguagePair, LiveAudioSource, RgbaImageData, SpeechEngineKind};
+use crate::platform::audio_capture::WasapiCaptureHandle;
 use crate::platform::clipboard::image_fingerprint;
 use crate::platform::ocr::{clean_ocr_lines, preprocess_rgba_image, WindowsOcrEngine};
 use crate::providers::deepseek::{parse_sse_line, DeepSeekTranslator};
+use crate::providers::google::GoogleTranslator;
 use crate::providers::youdao::{
     parse_jsonapi_response, parse_mobile_translate_html, YoudaoTranslator,
 };
+use crate::speech::model_manager::ensure_local_model_downloaded;
+use crate::speech::moonshine::MoonshineAsr;
+use crate::speech::vad::{SpeechSegmenter, VadEvent};
 
 pub fn run_bench_cli(args: &[String]) -> i32 {
     if args.is_empty() {
@@ -35,6 +40,13 @@ pub fn run_bench_cli(args: &[String]) -> i32 {
             bench_ocr(&args[1..])
         }
         "live-net" => bench_live_net(),
+        "speech-wav" => {
+            if args.len() < 2 {
+                eprintln!("Usage: glossa-rs --bench speech-wav <16k_mono_pcm16.wav>");
+                return 2;
+            }
+            bench_speech_wav(&args[1])
+        }
         other => {
             eprintln!("Unknown bench subcommand: {other}");
             2
@@ -330,5 +342,194 @@ fn bench_live_net() -> i32 {
     });
 
     println!("{output}");
+    0
+}
+
+fn read_pcm16_wav_mono(path: &Path) -> Result<Vec<f32>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("Failed to read WAV: {e}"))?;
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("Not a valid RIFF/WAVE file.".to_string());
+    }
+    // Locate "data" chunk cleanly (handles non-standard extra chunks before data)
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let chunk_id = &bytes[pos..pos + 4];
+        let chunk_len = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        let data_start = pos + 8;
+        let data_end = (data_start + chunk_len).min(bytes.len());
+        if chunk_id == b"data" {
+            let mut out = Vec::with_capacity((data_end - data_start) / 2);
+            for s in bytes[data_start..data_end].chunks_exact(2) {
+                let sample = i16::from_le_bytes([s[0], s[1]]);
+                out.push((sample as f32) / 32768.0);
+            }
+            return Ok(out);
+        }
+        pos = data_start + chunk_len + (chunk_len % 2);
+    }
+    Err("WAV file had no data chunk.".to_string())
+}
+
+fn bench_speech_wav(wav_path: &str) -> i32 {
+    let samples = match read_pcm16_wav_mono(Path::new(wav_path)) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+
+    // Verify WASAPI loopback opens and closes cleanly on this machine
+    let wasapi_ok = match WasapiCaptureHandle::start(
+        LiveAudioSource::SystemAudio,
+        |_s| {},
+        |e| eprintln!("WASAPI error: {e}"),
+    ) {
+        Ok(mut cap) => {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            cap.stop();
+            true
+        }
+        Err(e) => {
+            eprintln!("WASAPI start error: {e}");
+            false
+        }
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let t_dl = Instant::now();
+    let model_info = match rt.block_on(ensure_local_model_downloaded(
+        SpeechEngineKind::LocalMoonshineTiny,
+        None,
+        |_dl, _tot| {},
+    )) {
+        Ok(info) => info,
+        Err(e) => {
+            eprintln!("Model download error: {e}");
+            return 1;
+        }
+    };
+    let dl_ms = t_dl.elapsed().as_secs_f64() * 1000.0;
+
+    let t_load = Instant::now();
+    let asr = match MoonshineAsr::load_from_dir(&model_info.model_dir) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("Model load error: {e}");
+            return 1;
+        }
+    };
+    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+
+    // Run full audio directly AND through SpeechSegmenter VAD
+    let t_full = Instant::now();
+    let full_detailed = match asr.transcribe_16k_detailed(&samples) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("Transcription error: {e}");
+            return 1;
+        }
+    };
+    let full_asr_ms = t_full.elapsed().as_secs_f64() * 1000.0;
+    let full_text = asr.transcribe_16k(&samples).unwrap_or_default();
+
+    let mut vad = SpeechSegmenter::new();
+    let mut padded = samples.clone();
+    padded.extend(std::iter::repeat(0.0_f32).take(16_000)); // 1s trailing silence
+    let mut vad_segments = Vec::new();
+    for ev in vad.push_samples(&padded) {
+        if let VadEvent::Final { samples: seg, .. } = ev {
+            let t_s = Instant::now();
+            if let Ok(det) = asr.transcribe_16k_detailed(&seg) {
+                let accepted = det.as_ref().is_some_and(|m| {
+                    crate::speech::moonshine::passes_english_confidence(m)
+                        && crate::speech::moonshine::is_valid_english_speech(&m.text)
+                });
+                let raw_text = det.as_ref().map(|m| m.text.clone()).unwrap_or_default();
+                let mean_logprob = det.as_ref().map(|m| m.mean_logprob).unwrap_or(-99.0);
+                let mean_prob = det.as_ref().map(|m| m.mean_prob).unwrap_or(0.0);
+                let low_conf_ratio = det.as_ref().map(|m| m.low_conf_ratio).unwrap_or(1.0);
+                vad_segments.push(json!({
+                    "duration_s": (seg.len() as f64) / 16_000.0,
+                    "asr_ms": t_s.elapsed().as_secs_f64() * 1000.0,
+                    "raw_text": raw_text,
+                    "accepted": accepted,
+                    "mean_logprob": mean_logprob,
+                    "mean_prob": mean_prob,
+                    "low_conf_ratio": low_conf_ratio,
+                }));
+            }
+        }
+    }
+
+    drop(asr); // Explicitly verify drop releases weights cleanly
+
+    let cfg = load_config(None, None);
+    let ds = DeepSeekTranslator::new(
+        cfg.deepseek_api_key.clone(),
+        cfg.deepseek_base_url.clone(),
+        cfg.deepseek_model.clone(),
+        20,
+    );
+    let tr = if !full_text.is_empty() && !cfg.deepseek_api_key.is_empty() {
+        let r = rt.block_on(ds.translate_live_english_stream::<fn(&str)>(&full_text, None, None));
+        (r.translation, r.error, r.elapsed_ms, r.ignored)
+    } else if !full_text.is_empty() {
+        let google = GoogleTranslator::new(8);
+        let r = rt.block_on(google.translate(
+            &full_text,
+            LanguagePair::new(LangCode::En, LangCode::Zh),
+            None,
+        ));
+        (r.translation, r.error, r.elapsed_ms, false)
+    } else {
+        (String::new(), None, 0, false)
+    };
+
+    let explain = if !full_text.is_empty() && !tr.3 && !cfg.deepseek_api_key.is_empty() {
+        let r = rt.block_on(ds.explain_sentence_stream::<fn(&str)>(
+            &full_text,
+            if tr.0.is_empty() { None } else { Some(tr.0.as_str()) },
+            None,
+            None,
+        ));
+        (r.explanation, r.error, r.elapsed_ms)
+    } else {
+        (String::new(), None, 0)
+    };
+
+    println!(
+        "{}",
+        json!({
+            "wasapi_loopback_ok": wasapi_ok,
+            "audio_secs": (samples.len() as f64) / 16_000.0,
+            "download_ms": dl_ms,
+            "load_ms": load_ms,
+            "full_asr_ms": full_asr_ms,
+            "full_raw_text": full_detailed.as_ref().map(|d| d.text.as_str()).unwrap_or(""),
+            "full_mean_logprob": full_detailed.as_ref().map(|d| d.mean_logprob).unwrap_or(-99.0),
+            "full_mean_prob": full_detailed.as_ref().map(|d| d.mean_prob).unwrap_or(0.0),
+            "full_low_conf_ratio": full_detailed.as_ref().map(|d| d.low_conf_ratio).unwrap_or(1.0),
+            "full_text": full_text,
+            "vad_segments": vad_segments,
+            "zh_translation": tr.0,
+            "zh_error": tr.1,
+            "zh_ms": tr.2,
+            "zh_ignored": tr.3,
+            "explain": explain.0,
+            "explain_error": explain.1,
+            "explain_ms": explain.2,
+        })
+    );
     0
 }
